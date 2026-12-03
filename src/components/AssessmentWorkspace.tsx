@@ -31,6 +31,7 @@ import { useTheme } from "./ThemeProvider";
 import { MarkdownText } from "./MarkdownText";
 import { TokenBudgetMeter } from "./TokenBudgetMeter";
 import { ScorecardView } from "./ScorecardView";
+import { ProctoringMonitor } from "./ProctoringMonitor";
 import {
   analyzePromptEfficiency,
   type PromptCompressionResult,
@@ -1682,6 +1683,10 @@ export function AssessmentWorkspace({
         </aside>
         )}
       </div>
+      <ProctoringMonitor
+        sessionId={session.id}
+        isSubmitted={false}
+      />
     </div>
   );
 }

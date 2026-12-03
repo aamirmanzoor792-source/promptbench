@@ -231,7 +231,10 @@ export default async function AdminSessionReviewPage({
                     className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-xs"
                   >
                     <span className="shrink-0 font-mono font-semibold text-amber-500">
-                      {ev.event_type}
+                      {ev.event_type === "tab_blur" ||
+                      ev.event_type === "tab_switched"
+                        ? "tab_switched (Tab Switched)"
+                        : ev.event_type}
                     </span>
                     <span className="break-all font-mono text-[11px] text-[var(--text-muted)]">
                       {JSON.stringify(ev.metadata)}

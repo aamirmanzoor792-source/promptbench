@@ -154,6 +154,7 @@ export interface IntegrityEvent {
   session_id: string;
   event_type:
     | "session_start"
+    | "tab_switched"
     | "tab_blur"
     | "large_paste"
     | "ai_code_applied"

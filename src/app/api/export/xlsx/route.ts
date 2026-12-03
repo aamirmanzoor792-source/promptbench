@@ -27,29 +27,51 @@ export async function GET() {
     );
   }
 
-  const [{ data: sessions }, { data: turns }] = await Promise.all([
-    supabase
-      .from("candidate_sessions")
-      .select(
-        `
+  const [{ data: sessions }, { data: turns }, { data: integrityLogs }] =
+    await Promise.all([
+      supabase
+        .from("candidate_sessions")
+        .select(
+          `
         *,
         challenge:challenges(title, difficulty),
         scorecard:scorecards(*)
       `
-      )
-      .eq("is_practice", false)
-      .order("started_at", { ascending: false }),
-    supabase
-      .from("prompt_turns")
-      .select(
-        `
+        )
+        .eq("is_practice", false)
+        .order("started_at", { ascending: false }),
+      supabase
+        .from("prompt_turns")
+        .select(
+          `
         *,
         session:candidate_sessions!inner(candidate_name, candidate_email, is_practice)
       `
-      )
-      .eq("session.is_practice", false)
-      .order("created_at", { ascending: true }),
-  ]);
+        )
+        .eq("session.is_practice", false)
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("integrity_events")
+        .select(
+          `
+        *,
+        session:candidate_sessions!inner(candidate_name, candidate_email, is_practice, challenge:challenges(title))
+      `
+        )
+        .eq("session.is_practice", false)
+        .order("created_at", { ascending: true }),
+    ]);
+
+  // Precompute per-session tab switch & total integrity event counts
+  const tabSwitchCountBySession = new Map<string, number>();
+  const integrityCountBySession = new Map<string, number>();
+  for (const ev of integrityLogs ?? []) {
+    const sid = String(ev.session_id);
+    integrityCountBySession.set(sid, (integrityCountBySession.get(sid) || 0) + 1);
+    if (ev.event_type === "tab_switched" || ev.event_type === "tab_blur") {
+      tabSwitchCountBySession.set(sid, (tabSwitchCountBySession.get(sid) || 0) + 1);
+    }
+  }
 
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "PromptBench AI Coding Assessment Platform";
@@ -75,6 +97,8 @@ export async function GET() {
     { header: "Est. Cost (USD)", key: "cost_usd", width: 16 },
     { header: "Cost Saved (USD)", key: "saved_usd", width: 16 },
     { header: "Efficiency (Pts/1K Tok)", key: "efficiency_idx", width: 22 },
+    { header: "Tab Switches", key: "tab_switches", width: 14 },
+    { header: "Integrity Events", key: "integrity_events", width: 16 },
     { header: "Verdict", key: "verdict", width: 42 },
   ];
 
@@ -118,6 +142,8 @@ export async function GET() {
       cost_usd: `$${cost.costUsd.toFixed(5)}`,
       saved_usd: `$${cost.savedUsd.toFixed(5)}`,
       efficiency_idx: efficiencyIdx,
+      tab_switches: tabSwitchCountBySession.get(s.id) || 0,
+      integrity_events: integrityCountBySession.get(s.id) || 0,
       verdict: breakdown?.overall_verdict || s.phase,
     });
   }
@@ -210,6 +236,47 @@ export async function GET() {
       naive: t.naive_tokens_estimate,
       saved: t.tokens_saved,
       excerpt: String(t.user_prompt || "").slice(0, 140),
+    });
+  }
+
+  // Sheet 4: Proctoring & Integrity Logs
+  const integritySheet = workbook.addWorksheet("Integrity Logs");
+  integritySheet.columns = [
+    { header: "Candidate Name", key: "name", width: 22 },
+    { header: "Email", key: "email", width: 30 },
+    { header: "Challenge", key: "challenge", width: 28 },
+    { header: "Event Type", key: "event_type", width: 22 },
+    { header: "Timestamp (UTC)", key: "timestamp", width: 24 },
+    { header: "Metadata / Details", key: "metadata", width: 56 },
+  ];
+  integritySheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
+  integritySheet.getRow(1).fill = {
+    type: "pattern",
+    pattern: "solid",
+    fgColor: { argb: "FF92400E" },
+  };
+
+  for (const ev of integrityLogs ?? []) {
+    const sess = ev.session as unknown as {
+      candidate_name?: string;
+      candidate_email?: string;
+      challenge?: { title?: string } | null;
+    } | null;
+    const rawType = String(ev.event_type || "");
+    const displayType =
+      rawType === "tab_switched" || rawType === "tab_blur"
+        ? "Tab Switched"
+        : rawType;
+
+    integritySheet.addRow({
+      name: sess?.candidate_name || "Unknown",
+      email: sess?.candidate_email || "—",
+      challenge: sess?.challenge?.title || "—",
+      event_type: displayType,
+      timestamp: ev.created_at
+        ? new Date(ev.created_at).toISOString().replace("T", " ").slice(0, 19)
+        : "—",
+      metadata: JSON.stringify(ev.metadata ?? {}),
     });
   }
 

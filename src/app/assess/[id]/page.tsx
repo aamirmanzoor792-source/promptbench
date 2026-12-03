@@ -32,6 +32,18 @@ export default async function AssessSessionPage({
 
   if (!session) notFound();
 
+  // Prevent candidates from re-opening a submitted official exam via direct URL or browser history
+  if (session.phase === "submitted" && !session.is_practice) {
+    const { data: viewerProfile } = await supabase
+      .from("profiles")
+      .select("role")
+      .eq("id", user.id)
+      .single();
+    if (viewerProfile?.role === "candidate") {
+      redirect("/profile");
+    }
+  }
+
   const [
     { data: challenge },
     { data: publicTests },

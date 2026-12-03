@@ -125,6 +125,9 @@ export function AssessmentWorkspace({
     "center"
   );
   const [showExitModal, setShowExitModal] = useState(false);
+  const [tabSwitchCount, setTabSwitchCount] = useState(0);
+  const [tabWarningVisible, setTabWarningVisible] = useState(false);
+  const lastTabSwitchRef = useRef<number>(0);
 
   // Internal editor-only clipboard tracking (allows copy/paste inside Monaco, blocks external paste)
   const editorInstanceRef = useRef<{
@@ -289,26 +292,52 @@ export function AssessmentWorkspace({
     };
   }, [session.phase, session.is_practice]);
 
-  // Integrity listener: log tab blur events
+  // Integrity listener: log tab_switched events and flag a live warning when candidate moves away
   useEffect(() => {
     if (session.phase === "submitted") return;
-    function onVisibilityChange() {
-      if (document.hidden) {
+
+    function recordTabSwitch(reason: "tab_hidden" | "window_blur") {
+      const now = Date.now();
+      if (now - lastTabSwitchRef.current < 1500) return;
+      lastTabSwitchRef.current = now;
+
+      setTabSwitchCount((prev) => {
+        const nextCount = prev + 1;
+        setTabWarningVisible(true);
         fetch(`/api/sessions/${session.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             integrity_event: {
-              event_type: "tab_blur",
-              metadata: { at: new Date().toISOString() },
+              event_type: "tab_switched",
+              metadata: {
+                at: new Date().toISOString(),
+                count: nextCount,
+                reason,
+              },
             },
           }),
         }).catch(() => {});
+        return nextCount;
+      });
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden) {
+        recordTabSwitch("tab_hidden");
       }
     }
+
+    function onWindowBlur() {
+      recordTabSwitch("window_blur");
+    }
+
     document.addEventListener("visibilitychange", onVisibilityChange);
-    return () =>
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onWindowBlur);
+    };
   }, [session.id, session.phase]);
 
   useEffect(() => {
@@ -852,6 +881,33 @@ export function AssessmentWorkspace({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Tab Switch Proctoring Warning Banner */}
+      {tabWarningVisible && (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/15 px-4 py-2 text-xs text-red-400"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-red-500" />
+            <span>
+              <strong className="font-bold text-red-300">
+                Proctoring Warning #{tabSwitchCount}: Tab Switched.
+              </strong>{" "}
+              Leaving the assessment window has been flagged and recorded in your
+              integrity log for Evaluator review. Please stay on this tab until
+              submission.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTabWarningVisible(false)}
+            className="rounded-lg border border-red-500/40 bg-red-500/20 px-2.5 py-1 text-[11px] font-semibold text-red-200 hover:bg-red-500/30"
+          >
+            Acknowledge
+          </button>
         </div>
       )}
 

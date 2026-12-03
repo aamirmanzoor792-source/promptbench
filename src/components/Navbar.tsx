@@ -65,7 +65,7 @@ export function Navbar({ userName, role }: NavbarProps) {
                 </span>
               </Link>
             )}
-            {role !== "evaluator" && (
+            {role === "candidate" && (
               <Link
                 href="/dashboard"
                 className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] sm:px-3"

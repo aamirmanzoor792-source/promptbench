@@ -33,6 +33,8 @@ import {
   UserCheck,
   ShieldAlert,
   Search,
+  Trash2,
+  Wand2,
 } from "lucide-react";
 import { estimateSessionCostUsd } from "@/lib/engines/ai-provider";
 import { formatNumber } from "@/lib/utils";
@@ -195,10 +197,75 @@ export function AdminConsoleClient({
   const [description, setDescription] = useState("");
   const [timeLimit, setTimeLimit] = useState(45);
   const [tokenBudget, setTokenBudget] = useState(6000);
-  const [publicInput, setPublicInput] = useState('{"input": [1, 2, 3]}');
-  const [publicOutput, setPublicOutput] = useState("[1, 2, 3]");
-  const [debugInput, setDebugInput] = useState('{"input": []}');
-  const [debugOutput, setDebugOutput] = useState("[]");
+  const [starterCode, setStarterCode] = useState<{
+    python: string;
+    javascript: string;
+  }>({
+    python:
+      'import sys, json\n\ndef solve(data):\n    # TODO\n    return data\n\nif __name__ == "__main__":\n    print(json.dumps(solve(json.loads(sys.stdin.read()))))\n',
+    javascript:
+      'const fs = require("fs");\nfunction solve(data) {\n  // TODO\n  return data;\n}\nconsole.log(JSON.stringify(solve(JSON.parse(fs.readFileSync(0, "utf8")))));\n',
+  });
+  const [referenceSolution, setReferenceSolution] = useState<
+    Record<string, string>
+  >({});
+  const [bugInjectionSpec, setBugInjectionSpec] = useState<
+    Record<string, unknown>
+  >({
+    python: {
+      language: "python",
+      title: "Boundary Comparison Bug",
+      description: "Mutated boundary operator in candidate solution.",
+      hint: "Check boundary comparison operators.",
+      mutations: [{ pattern: ">=", replacement: ">" }],
+      fallback_bug_instruction: "Introduce a subtle off-by-one bug.",
+    },
+    javascript: {
+      language: "javascript",
+      title: "Boundary Comparison Bug",
+      description: "Mutated boundary operator in candidate solution.",
+      hint: "Check boundary comparison operators.",
+      mutations: [{ pattern: ">=", replacement: ">" }],
+      fallback_bug_instruction: "Introduce a subtle off-by-one bug.",
+    },
+  });
+  const [testCases, setTestCases] = useState<
+    Array<{
+      id: string;
+      name: string;
+      input: string;
+      expected_output: string;
+      visibility: "public" | "hidden" | "debug";
+      aiGenerated?: boolean;
+    }>
+  >([
+    {
+      id: "tc-pub-1",
+      name: "Public Case 1",
+      input: '{"input": [1, 2, 3]}',
+      expected_output: "[1, 2, 3]",
+      visibility: "public",
+    },
+    {
+      id: "tc-hid-1",
+      name: "Hidden Edge Case 1",
+      input: '{"input": []}',
+      expected_output: "[]",
+      visibility: "hidden",
+    },
+    {
+      id: "tc-dbg-1",
+      name: "Debug Regression Case",
+      input: '{"input": [0]}',
+      expected_output: "[0]",
+      visibility: "debug",
+    },
+  ]);
+
+  const [aiChallengePrompt, setAiChallengePrompt] = useState("");
+  const [generatingChallenge, setGeneratingChallenge] = useState(false);
+  const [generatingHiddenTests, setGeneratingHiddenTests] = useState(false);
+  const [aiStatusMsg, setAiStatusMsg] = useState<string | null>(null);
 
   const normalizedSessions = sessions.map((s) => {
     const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
@@ -379,9 +446,171 @@ export function AdminConsoleClient({
     evaluators.map((e) => [e.id, e.full_name || e.email])
   );
 
+  async function handleGenerateChallengeWithAI() {
+    if (!aiChallengePrompt.trim() || generatingChallenge) return;
+    setCreateError(null);
+    setAiStatusMsg(null);
+    setGeneratingChallenge(true);
+    try {
+      const res = await fetch("/api/admin/challenges/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "full_challenge",
+          prompt: aiChallengePrompt.trim(),
+          difficulty,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.challenge) {
+        setCreateError(data.error || "Failed to generate challenge with AI");
+        return;
+      }
+      const ch = data.challenge;
+      setTitle(ch.title || "");
+      setDifficulty(ch.difficulty || "Medium");
+      setDescription(ch.description || "");
+      setTimeLimit(Number(ch.time_limit_minutes) || 45);
+      setTokenBudget(Number(ch.token_budget) || 6000);
+      if (ch.starter_code?.python || ch.starter_code?.javascript) {
+        setStarterCode({
+          python: ch.starter_code.python || starterCode.python,
+          javascript: ch.starter_code.javascript || starterCode.javascript,
+        });
+      }
+      if (ch.reference_solution) {
+        setReferenceSolution(ch.reference_solution);
+      }
+      if (ch.bug_injection_spec && Object.keys(ch.bug_injection_spec).length > 0) {
+        setBugInjectionSpec(ch.bug_injection_spec);
+      }
+      if (Array.isArray(ch.test_cases) && ch.test_cases.length > 0) {
+        setTestCases(
+          ch.test_cases.map(
+            (
+              tc: {
+                name: string;
+                input: string;
+                expected_output: string;
+                visibility: "public" | "hidden" | "debug";
+              },
+              idx: number
+            ) => ({
+              id: `ai-tc-${Date.now()}-${idx}`,
+              name: tc.name,
+              input: tc.input,
+              expected_output: tc.expected_output,
+              visibility: tc.visibility,
+              aiGenerated: true,
+            })
+          )
+        );
+      }
+      setAiStatusMsg(
+        `AI generated challenge & ${
+          ch.test_cases?.length ?? 0
+        } test cases (${data.model || "Gemini"}). Please review and verify before saving.`
+      );
+    } catch {
+      setCreateError("Network error while generating challenge with AI.");
+    } finally {
+      setGeneratingChallenge(false);
+    }
+  }
+
+  async function handleGenerateHiddenTestsWithAI() {
+    if (generatingHiddenTests) return;
+    setCreateError(null);
+    setAiStatusMsg(null);
+    setGeneratingHiddenTests(true);
+    try {
+      const res = await fetch("/api/admin/challenges/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "hidden_tests",
+          title,
+          description,
+          existing_tests: testCases.map((tc) => ({
+            name: tc.name,
+            input: tc.input,
+            expected_output: tc.expected_output,
+            visibility: tc.visibility,
+          })),
+          count: 4,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !Array.isArray(data.test_cases)) {
+        setCreateError(
+          data.error || "Failed to generate hidden test cases with AI"
+        );
+        return;
+      }
+      const generated = data.test_cases.map(
+        (
+          tc: { name: string; input: string; expected_output: string },
+          idx: number
+        ) => ({
+          id: `ai-hid-${Date.now()}-${idx}`,
+          name: tc.name,
+          input: tc.input,
+          expected_output: tc.expected_output,
+          visibility: "hidden" as const,
+          aiGenerated: true,
+        })
+      );
+      setTestCases((prev) => [...prev, ...generated]);
+      setAiStatusMsg(
+        `Generated ${generated.length} hidden test cases (${
+          data.model || "Gemini"
+        }). Review & verify each input/expected output below.`
+      );
+    } catch {
+      setCreateError("Network error while generating hidden test cases.");
+    } finally {
+      setGeneratingHiddenTests(false);
+    }
+  }
+
+  function handleAddManualTestCase(
+    visibility: "public" | "hidden" | "debug" = "hidden"
+  ) {
+    setTestCases((prev) => [
+      ...prev,
+      {
+        id: `manual-tc-${Date.now()}`,
+        name: `${
+          visibility === "hidden"
+            ? "Hidden Case"
+            : visibility === "debug"
+            ? "Debug Case"
+            : "Public Case"
+        } ${prev.filter((t) => t.visibility === visibility).length + 1}`,
+        input: "{}",
+        expected_output: "[]",
+        visibility,
+      },
+    ]);
+  }
+
   async function handleCreateChallenge(e: React.FormEvent) {
     e.preventDefault();
     setCreateError(null);
+    const validTests = testCases
+      .map((tc) => ({
+        name: tc.name.trim() || "Test Case",
+        input: tc.input.trim(),
+        expected_output: tc.expected_output.trim(),
+        visibility: tc.visibility,
+      }))
+      .filter((tc) => tc.input.length > 0 && tc.expected_output.length > 0);
+
+    if (validTests.length === 0) {
+      setCreateError("Add at least one valid test case before saving.");
+      return;
+    }
+
     setCreating(true);
     try {
       const res = await fetch("/api/challenges", {
@@ -394,45 +623,10 @@ export function AdminConsoleClient({
           supported_languages: ["python", "javascript"],
           time_limit_minutes: timeLimit,
           token_budget: tokenBudget,
-          starter_code: {
-            python:
-              'import sys, json\n\ndef solve(data):\n    # TODO\n    return data\n\nif __name__ == "__main__":\n    print(json.dumps(solve(json.loads(sys.stdin.read()))))\n',
-            javascript:
-              'const fs = require("fs");\nfunction solve(data) {\n  // TODO\n  return data;\n}\nconsole.log(JSON.stringify(solve(JSON.parse(fs.readFileSync(0, "utf8")))));\n',
-          },
-          reference_solution: {},
-          bug_injection_spec: {
-            python: {
-              language: "python",
-              title: "Boundary Comparison Bug",
-              description: "Mutated boundary operator in candidate solution.",
-              hint: "Check boundary comparison operators.",
-              mutations: [{ pattern: ">=", replacement: ">" }],
-              fallback_bug_instruction: "Introduce a subtle off-by-one bug.",
-            },
-            javascript: {
-              language: "javascript",
-              title: "Boundary Comparison Bug",
-              description: "Mutated boundary operator in candidate solution.",
-              hint: "Check boundary comparison operators.",
-              mutations: [{ pattern: ">=", replacement: ">" }],
-              fallback_bug_instruction: "Introduce a subtle off-by-one bug.",
-            },
-          },
-          test_cases: [
-            {
-              name: "Public Case 1",
-              input: publicInput,
-              expected_output: publicOutput,
-              visibility: "public",
-            },
-            {
-              name: "Debug Regression Case",
-              input: debugInput,
-              expected_output: debugOutput,
-              visibility: "debug",
-            },
-          ],
+          starter_code: starterCode,
+          reference_solution: referenceSolution,
+          bug_injection_spec: bugInjectionSpec,
+          test_cases: validTests,
         }),
       });
       const data = await res.json();
@@ -444,6 +638,8 @@ export function AdminConsoleClient({
       setShowCreateForm(false);
       setTitle("");
       setDescription("");
+      setAiChallengePrompt("");
+      setAiStatusMsg(null);
       router.refresh();
     } catch {
       setCreateError("Network error creating challenge");
@@ -1132,6 +1328,51 @@ export function AdminConsoleClient({
               <h3 className="text-base font-bold text-[var(--text-primary)]">
                 Create New AI-Assisted Coding Challenge
               </h3>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                Design manually below or use AI to draft the complete problem,
+                starter code, and hidden test cases — you can edit and verify
+                every field before saving.
+              </p>
+
+              {/* AI Challenge Generator Bar */}
+              <div className="mt-4 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-4">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--accent)]">
+                  <Wand2 className="h-3.5 w-3.5" />
+                  AI Challenge Designer (Prompt → Full Challenge + Hidden Tests)
+                </div>
+                <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={aiChallengePrompt}
+                    onChange={(e) => setAiChallengePrompt(e.target.value)}
+                    placeholder="e.g., Design a Medium backend challenge about circuit-breaker failure thresholds & half-open recovery..."
+                    className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={generatingChallenge || !aiChallengePrompt.trim()}
+                    onClick={handleGenerateChallengeWithAI}
+                    className="btn-tactile inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-50"
+                  >
+                    {generatingChallenge ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {generatingChallenge
+                      ? "Generating..."
+                      : "Generate Challenge with AI"}
+                  </button>
+                </div>
+              </div>
+
+              {aiStatusMsg && (
+                <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-500">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>{aiStatusMsg}</span>
+                </div>
+              )}
+
               {createError && (
                 <div className="mt-3 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-500">
                   {createError}
@@ -1215,46 +1456,155 @@ export function AdminConsoleClient({
                 </div>
               </div>
 
-              <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-muted)]">
-                    Public Test Input (JSON)
-                  </label>
-                  <input
-                    value={publicInput}
-                    onChange={(e) => setPublicInput(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
+              {/* Test Cases Builder (Manual + AI Hidden Test Case Generator) */}
+              <div className="mt-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)]/60 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">
+                      Test Cases ({testCases.length}) — Public, Hidden &amp; Debug
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      Add test cases manually or generate hidden edge cases with
+                      AI to review and verify.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAddManualTestCase("public")}
+                      className="btn-tactile inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Public
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddManualTestCase("hidden")}
+                      className="btn-tactile inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Hidden
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddManualTestCase("debug")}
+                      className="btn-tactile inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Debug
+                    </button>
+                    <button
+                      type="button"
+                      disabled={generatingHiddenTests}
+                      onClick={handleGenerateHiddenTestsWithAI}
+                      className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent)] hover:opacity-90 disabled:opacity-50"
+                    >
+                      {generatingHiddenTests ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {generatingHiddenTests
+                        ? "Generating Hidden Cases..."
+                        : "Generate Hidden Cases (AI)"}
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-muted)]">
-                    Public Expected Output (JSON)
-                  </label>
-                  <input
-                    value={publicOutput}
-                    onChange={(e) => setPublicOutput(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-muted)]">
-                    Debug Test Input (JSON)
-                  </label>
-                  <input
-                    value={debugInput}
-                    onChange={(e) => setDebugInput(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-muted)]">
-                    Debug Expected Output (JSON)
-                  </label>
-                  <input
-                    value={debugOutput}
-                    onChange={(e) => setDebugOutput(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
+
+                <div className="mt-3 space-y-2.5">
+                  {testCases.map((tc, idx) => (
+                    <div
+                      key={tc.id}
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          value={tc.name}
+                          onChange={(e) =>
+                            setTestCases((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, name: e.target.value }
+                                  : row
+                              )
+                            )
+                          }
+                          placeholder="Test case name"
+                          className="min-w-[160px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)]"
+                        />
+                        <select
+                          value={tc.visibility}
+                          onChange={(e) =>
+                            setTestCases((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? {
+                                      ...row,
+                                      visibility: e.target.value as
+                                        | "public"
+                                        | "hidden"
+                                        | "debug",
+                                    }
+                                  : row
+                              )
+                            )
+                          }
+                          className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)]"
+                        >
+                          <option value="public">Public</option>
+                          <option value="hidden">Hidden</option>
+                          <option value="debug">Debug</option>
+                        </select>
+                        {tc.aiGenerated && (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-500">
+                            AI Generated · Verify
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTestCases((prev) =>
+                              prev.filter((_, i) => i !== idx)
+                            )
+                          }
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
+                          title="Remove test case"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                        <input
+                          value={tc.input}
+                          onChange={(e) =>
+                            setTestCases((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, input: e.target.value }
+                                  : row
+                              )
+                            )
+                          }
+                          placeholder='Input JSON (e.g. {"nums":[1,2]})'
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                        />
+                        <input
+                          value={tc.expected_output}
+                          onChange={(e) =>
+                            setTestCases((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, expected_output: e.target.value }
+                                  : row
+                              )
+                            )
+                          }
+                          placeholder="Expected Output JSON"
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                        />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
 

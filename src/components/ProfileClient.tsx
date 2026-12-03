@@ -44,12 +44,14 @@ interface CandidateSessionRow {
         score_released?: boolean;
         evaluator_reviewed_at?: string | null;
         evaluator_decision?: "passed" | "rejected" | null;
+        evaluator_notes?: string | null;
       }>
     | {
         total_score: number;
         score_released?: boolean;
         evaluator_reviewed_at?: string | null;
         evaluator_decision?: "passed" | "rejected" | null;
+        evaluator_notes?: string | null;
       }
     | null;
 }
@@ -99,6 +101,11 @@ export function ProfileClient({
   const [passMsg, setPassMsg] = useState<{
     type: "ok" | "err";
     text: string;
+  } | null>(null);
+  const [feedbackModal, setFeedbackModal] = useState<{
+    title: string;
+    decision: "passed" | "rejected" | null;
+    notes: string;
   } | null>(null);
 
   async function handleUpdateName(e: React.FormEvent) {
@@ -474,13 +481,31 @@ export function ProfileClient({
                         </td>
                         <td className="px-4 py-3 text-right">
                           {s.phase === "submitted" ? (
-                            <Link
-                              href={`/assess/${s.id}`}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--accent)] hover:underline"
-                            >
-                              {isReleased ? "View Feedback" : "View Status"}
-                              <ArrowRight className="h-3.5 w-3.5" />
-                            </Link>
+                            !isPractice && isReleased ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFeedbackModal({
+                                    title:
+                                      s.challenge?.title ||
+                                      "Official Assessment",
+                                    decision: sc?.evaluator_decision ?? null,
+                                    notes:
+                                      sc?.evaluator_notes ||
+                                      "Your official assessment has been reviewed.",
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--accent)] hover:underline"
+                              >
+                                View Feedback
+                                <ArrowRight className="h-3.5 w-3.5" />
+                              </button>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-muted)]">
+                                <Lock className="h-3 w-3" />
+                                {isPractice ? "Completed" : "Submitted · Locked"}
+                              </span>
+                            )
                           ) : isPractice ? (
                             <Link
                               href={`/assess/${s.id}`}
@@ -626,6 +651,51 @@ export function ProfileClient({
           </button>
         </form>
       </div>
+
+      {/* Read-only Released Feedback Modal (keeps submitted exams permanently closed) */}
+      {feedbackModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="surface-card w-full max-w-lg rounded-2xl p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
+                  Official Assessment Feedback
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  {feedbackModal.title}
+                </p>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                  feedbackModal.decision === "passed"
+                    ? "bg-emerald-500/15 text-emerald-500"
+                    : feedbackModal.decision === "rejected"
+                    ? "bg-red-500/15 text-red-500"
+                    : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                }`}
+              >
+                {feedbackModal.decision === "passed"
+                  ? "Passed"
+                  : feedbackModal.decision === "rejected"
+                  ? "Not Selected"
+                  : "Reviewed"}
+              </span>
+            </div>
+            <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4 text-sm leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
+              {feedbackModal.notes}
+            </div>
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setFeedbackModal(null)}
+                className="btn-tactile rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-fg)]"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

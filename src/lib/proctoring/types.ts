@@ -5,7 +5,10 @@ export type ProctoringEventType =
   | "RAPID_MOVEMENT"
   | "CAMERA_BLOCKED"
   | "CAMERA_DISCONNECTED"
-  | "CAMERA_PERMISSION_DENIED";
+  | "CAMERA_PERMISSION_DENIED"
+  | "MIC_DISCONNECTED"
+  | "MIC_PERMISSION_DENIED"
+  | "LOUD_AUDIO_DETECTED";
 
 export type ProctoringSeverity = "low" | "medium" | "high";
 

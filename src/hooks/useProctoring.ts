@@ -13,10 +13,11 @@ import type {
 
 export type ProctoringStatus =
   | "idle"
-  | "requesting_camera"
+  | "requesting_media"
   | "active"
-  | "camera_denied"
-  | "camera_disconnected"
+  | "permission_denied"
+  | "disconnected"
+  | "insecure_context"
   | "error";
 
 interface UseProctoringOptions {
@@ -54,16 +55,24 @@ export function useProctoring({
   const [status, setStatus] = useState<ProctoringStatus>("idle");
   const [isRecording, setIsRecording] = useState(false);
   const [modelReady, setModelReady] = useState(false);
+  const [micActive, setMicActive] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [recentFlags, setRecentFlags] = useState<ProctoringLogItem[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const detectorRef = useRef<MovementAnomalyDetector | null>(null);
   const chunkIndexRef = useRef(0);
   const startedAtRef = useRef<number>(Date.now());
   const supabaseRef = useRef(createClient());
+
+  const retry = useCallback(() => {
+    setRetryToken((n) => n + 1);
+  }, []);
 
   const captureSnapshotBlob = useCallback(async (): Promise<Blob | null> => {
     const video = videoRef.current;
@@ -169,12 +178,19 @@ export function useProctoring({
     }
     recorderRef.current = null;
 
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
 
     setIsRecording(false);
+    setMicActive(false);
+    setAudioLevel(0);
     setStatus("idle");
   }, []);
 
@@ -188,16 +204,28 @@ export function useProctoring({
     let intervalId: number | null = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let faceLandmarker: any = null;
+    let analyser: AnalyserNode | null = null;
+    let audioSamples: Uint8Array<ArrayBuffer> | null = null;
+    let loudAudioStartMs: number | null = null;
+    let lastLoudAudioFlagMs = 0;
 
     async function start() {
-      setStatus("requesting_camera");
+      setStatus("requesting_media");
       setErrorMessage(null);
       startedAtRef.current = Date.now();
       detectorRef.current = new MovementAnomalyDetector(startedAtRef.current);
 
+      if (typeof window !== "undefined" && !window.isSecureContext) {
+        setStatus("insecure_context");
+        setErrorMessage(
+          "Camera & microphone require a secure context. Open this page via https:// or http://localhost:3001."
+        );
+        return;
+      }
+
       if (!navigator.mediaDevices?.getUserMedia) {
         setStatus("error");
-        setErrorMessage("Camera API is not supported in this browser.");
+        setErrorMessage("Camera & microphone APIs are not supported in this browser.");
         return;
       }
 
@@ -205,13 +233,15 @@ export function useProctoring({
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
-          audio: false,
+          audio: { echoCancellation: true, noiseSuppression: true },
         });
       } catch (err) {
         if (cancelled) return;
-        setStatus("camera_denied");
+        setStatus("permission_denied");
         setErrorMessage(
-          err instanceof Error ? err.message : "Camera permission was denied."
+          err instanceof Error
+            ? err.message
+            : "Camera and microphone permissions are required to start."
         );
         await reportFlag({
           eventType: "CAMERA_PERMISSION_DENIED",
@@ -234,12 +264,12 @@ export function useProctoring({
         await videoRef.current.play().catch(() => {});
       }
 
-      // Detect if candidate unplugs camera or revokes permission mid-session
+      // Monitor video track disconnect
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.onended = () => {
           if (cancelled) return;
-          setStatus("camera_disconnected");
+          setStatus("disconnected");
           setIsRecording(false);
           void reportFlag({
             eventType: "CAMERA_DISCONNECTED",
@@ -251,10 +281,40 @@ export function useProctoring({
         };
       }
 
-      // Start chunked MediaRecorder
+      // Monitor audio track disconnect & set up Web Audio level analyser
+      const audioTrack = stream.getAudioTracks()[0];
+      if (audioTrack) {
+        setMicActive(true);
+        audioTrack.onended = () => {
+          if (cancelled) return;
+          setMicActive(false);
+          setStatus("disconnected");
+          void reportFlag({
+            eventType: "MIC_DISCONNECTED",
+            severity: "high",
+            confidence: 1,
+            sessionOffsetMs: Date.now() - startedAtRef.current,
+            metadata: { label: audioTrack.label },
+          });
+        };
+
+        try {
+          const audioCtx = new AudioContext();
+          const source = audioCtx.createMediaStreamSource(stream);
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          audioSamples = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+          audioCtxRef.current = audioCtx;
+        } catch {
+          // Non-fatal: still record audio via MediaRecorder
+        }
+      }
+
+      // Start chunked MediaRecorder (video + audio)
       try {
-        const preferredMime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
-          ? "video/webm;codecs=vp8"
+        const preferredMime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
+          ? "video/webm;codecs=vp8,opus"
           : MediaRecorder.isTypeSupported("video/webm")
             ? "video/webm"
             : "";
@@ -274,7 +334,7 @@ export function useProctoring({
         recorderRef.current = recorder;
         setIsRecording(true);
       } catch {
-        // Recording unsupported, continue with live CV detection
+        // Recording unsupported, continue with live CV/audio detection
       }
 
       setStatus("active");
@@ -296,11 +356,9 @@ export function useProctoring({
         });
         if (!cancelled) setModelReady(true);
       } catch {
-        // Fall back to brightness-only camera-blocked detection if WASM/CDN fails
         if (!cancelled) setModelReady(false);
       }
 
-      // Sample frames for movement & pose anomalies
       const sampleCanvas = document.createElement("canvas");
       sampleCanvas.width = 64;
       sampleCanvas.height = 48;
@@ -312,6 +370,37 @@ export function useProctoring({
         if (!video || !detector || video.readyState < 2) return;
 
         const nowMs = Date.now();
+
+        // Audio level + sustained loud background audio check
+        if (analyser && audioSamples) {
+          analyser.getByteTimeDomainData(audioSamples);
+          let sumSq = 0;
+          for (let i = 0; i < audioSamples.length; i++) {
+            const norm = (audioSamples[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / audioSamples.length);
+          const level = Math.min(100, Math.round(rms * 260));
+          setAudioLevel(level);
+
+          if (level >= 45) {
+            if (loudAudioStartMs === null) {
+              loudAudioStartMs = nowMs;
+            } else if (nowMs - loudAudioStartMs >= 3000 && nowMs - lastLoudAudioFlagMs >= 15_000) {
+              lastLoudAudioFlagMs = nowMs;
+              void reportFlag({
+                eventType: "LOUD_AUDIO_DETECTED",
+                severity: "medium",
+                confidence: 0.85,
+                sessionOffsetMs: nowMs - startedAtRef.current,
+                metadata: { audioLevel: level, durationMs: nowMs - loudAudioStartMs },
+              });
+            }
+          } else {
+            loudAudioStartMs = null;
+          }
+        }
+
         let brightness = 128;
         if (sampleCtx) {
           sampleCtx.drawImage(video, 0, 0, sampleCanvas.width, sampleCanvas.height);
@@ -333,7 +422,6 @@ export function useProctoring({
             faceCount = landmarks.length;
 
             if (faceCount >= 1) {
-              // Landmark 1 is the nose tip in MediaPipe FaceMesh
               const nose = landmarks[0]?.[1];
               if (nose) {
                 nosePoint = { x: nose.x, y: nose.y };
@@ -376,15 +464,26 @@ export function useProctoring({
       }
       stopProctoring();
     };
-  }, [enabled, chunkDurationMs, sampleIntervalMs, reportFlag, stopProctoring, uploadRecordingChunk]);
+  }, [
+    enabled,
+    retryToken,
+    chunkDurationMs,
+    sampleIntervalMs,
+    reportFlag,
+    stopProctoring,
+    uploadRecordingChunk,
+  ]);
 
   return {
     videoRef,
     status,
     isRecording,
     modelReady,
+    micActive,
+    audioLevel,
     recentFlags,
     errorMessage,
+    retry,
     stopProctoring,
   };
 }

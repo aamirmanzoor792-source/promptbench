@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { createServerSupabase } from "@/lib/supabase/server";
 import { Navbar } from "@/components/Navbar";
 import { ProfileClient } from "@/components/ProfileClient";
+import { isDemoCandidateEmail } from "@/lib/demo-candidate";
 
 export default async function ProfilePage() {
   const supabase = await createServerSupabase();
@@ -66,6 +67,39 @@ export default async function ProfilePage() {
     created_at: profile?.created_at || user.created_at || new Date().toISOString(),
   };
 
+  const isDemoCandidate = isDemoCandidateEmail(safeProfile.email);
+  let demoChallenges: Array<{
+    id: string;
+    slug: string;
+    title: string;
+    difficulty: string;
+    time_limit_minutes: number;
+    token_budget: number;
+  }> = [];
+
+  if (isDemoCandidate) {
+    const [{ data: allChallenges }, { data: apps }] = await Promise.all([
+      supabase
+        .from("challenges")
+        .select("id, slug, title, difficulty, time_limit_minutes, token_budget")
+        .eq("is_active", true)
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("candidate_applications")
+        .select("assigned_challenge_ids")
+        .or(`user_id.eq.${user.id},email.ilike.${safeProfile.email}`)
+        .order("created_at", { ascending: false })
+        .limit(1),
+    ]);
+    const assignedIds: string[] = Array.isArray(apps?.[0]?.assigned_challenge_ids)
+      ? apps[0].assigned_challenge_ids
+      : [];
+    demoChallenges =
+      assignedIds.length > 0
+        ? (allChallenges ?? []).filter((c) => assignedIds.includes(c.id))
+        : allChallenges ?? [];
+  }
+
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Navbar
@@ -77,6 +111,7 @@ export default async function ProfilePage() {
         profile={safeProfile}
         stats={stats}
         sessions={safeProfile.role === "candidate" ? (rows as never[]) : []}
+        demoChallenges={demoChallenges}
       />
     </div>
   );

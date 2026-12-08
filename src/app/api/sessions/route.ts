@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { createServerSupabase } from "@/lib/supabase/server";
+import {
+  isDemoCandidateEmail,
+  isPrefilledDemoChallenge,
+} from "@/lib/demo-candidate";
 import type { SupportedLanguage } from "@/types/assessment";
 
 export async function GET() {
@@ -71,8 +75,11 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Challenge not found" }, { status: 404 });
   }
 
-  // Enforce strict single-access lock for candidates on official exams (practice sessions remain allowed)
-  if (!isPractice && profile?.role === "candidate") {
+  const candidateEmail = profile?.email || user.email || "";
+  const isDemoCandidate = isDemoCandidateEmail(candidateEmail);
+
+  // Enforce strict single-access lock for candidates on official exams (practice sessions & demo candidate account remain allowed)
+  if (!isPractice && profile?.role === "candidate" && !isDemoCandidate) {
     const { data: existingOfficial } = await supabase
       .from("candidate_sessions")
       .select("id, phase")
@@ -106,6 +113,13 @@ export async function POST(request: Request) {
 
   const starterCode =
     (challenge.starter_code as Record<string, string>)?.[language] || "";
+  const referenceSolution =
+    (challenge.reference_solution as Record<string, string>)?.[language] || "";
+  const usePrefilledDemoSolution =
+    isDemoCandidate &&
+    isPrefilledDemoChallenge(challenge.slug) &&
+    Boolean(referenceSolution.trim());
+  const initialCode = usePrefilledDemoSolution ? referenceSolution : starterCode;
   const expiresAt = new Date(
     Date.now() + (challenge.time_limit_minutes || 45) * 60 * 1000
   ).toISOString();
@@ -116,14 +130,16 @@ export async function POST(request: Request) {
       challenge_id: challenge.id,
       user_id: user.id,
       candidate_name: profile?.full_name || user.email?.split("@")[0] || "Candidate",
-      candidate_email: profile?.email || user.email || "",
+      candidate_email: candidateEmail,
       is_synthetic: false,
       is_practice: isPractice,
       assigned_evaluator_id: assignedEvaluatorId,
       language,
       phase: "coding",
-      current_code: starterCode,
+      current_code: initialCode,
       token_budget: challenge.token_budget || 6000,
+      tokens_used: usePrefilledDemoSolution ? 600 : 0,
+      tokens_saved: usePrefilledDemoSolution ? 220 : 0,
       expires_at: expiresAt,
     })
     .select("*")
@@ -136,20 +152,48 @@ export async function POST(request: Request) {
     );
   }
 
-  await Promise.all([
+  const initTasks: Array<PromiseLike<unknown>> = [
     supabase.from("code_revisions").insert({
       session_id: session.id,
       revision_number: 1,
-      source: "starter",
-      code: starterCode,
-      note: `Initialized ${language} starter template`,
+      source: usePrefilledDemoSolution ? "ai_apply" : "starter",
+      code: initialCode,
+      note: usePrefilledDemoSolution
+        ? `Pre-loaded working ${language} solution for live demo (ready for Run Tests & Bug Injection)`
+        : `Initialized ${language} starter template`,
     }),
     supabase.from("integrity_events").insert({
       session_id: session.id,
       event_type: "session_start",
-      metadata: { language, challenge_slug: challenge.slug },
+      metadata: {
+        language,
+        challenge_slug: challenge.slug,
+        ...(usePrefilledDemoSolution ? { demo_prefilled: true } : {}),
+      },
     }),
-  ]);
+  ];
+
+  if (usePrefilledDemoSolution) {
+    initTasks.push(
+      supabase.from("prompt_turns").insert({
+        session_id: session.id,
+        turn_number: 1,
+        phase: "coding",
+        user_prompt: `Implement the sliding window API rate limiter in ${language} over (t - window_sec, t] using per-client queues in O(1) amortized time per request.`,
+        ai_response: `Here is a clean O(1) amortized sliding window rate limiter implementation in ${language} that evicts timestamps at or before \`t - window_sec\` per client:\n\n\`\`\`${language}\n${initialCode}\n\`\`\``,
+        extracted_code: initialCode,
+        prompt_tokens: 310,
+        completion_tokens: 290,
+        cached_tokens: 0,
+        naive_tokens_estimate: 820,
+        tokens_saved: 220,
+        context_strategy: "standard",
+        efficiency_hints: [],
+      })
+    );
+  }
+
+  await Promise.all(initTasks);
 
   return NextResponse.json({ session }, { status: 201 });
 }

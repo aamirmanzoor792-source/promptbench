@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { Challenge, SupportedLanguage } from "@/types/assessment";
 import { formatNumber } from "@/lib/utils";
+import { isPrefilledDemoChallenge } from "@/lib/demo-candidate";
 
 interface SessionSummary {
   id: string;
@@ -40,33 +41,50 @@ export function CandidateDashboardClient({
   sessions,
   isAssignedScoped = false,
   assignedTrack = null,
+  isDemoCandidate = false,
 }: {
   challenges: Challenge[];
   sessions: SessionSummary[];
   isAssignedScoped?: boolean;
   assignedTrack?: string | null;
+  isDemoCandidate?: boolean;
 }) {
   const router = useRouter();
   const [selectedLang, setSelectedLang] =
     useState<SupportedLanguage>("python");
+  const [selectedChallengeId, setSelectedChallengeId] = useState<string>(
+    challenges.find((c) => isPrefilledDemoChallenge(c.slug))?.id ||
+      challenges[0]?.id ||
+      ""
+  );
   const [showInstructions, setShowInstructions] = useState(false);
   const [agreedRules, setAgreedRules] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Pick the next assigned/official challenge without revealing its title or statement before start
-  const primaryChallenge = challenges[0] || null;
+  const primaryChallenge =
+    (isDemoCandidate
+      ? challenges.find((c) => c.id === selectedChallengeId)
+      : null) ||
+    challenges[0] ||
+    null;
   // Optional warm-up challenge (uses an Easy challenge if available, marked as practice)
   const practiceChallenge =
     challenges.find((c) => c.difficulty === "Easy") ||
     challenges[challenges.length - 1] ||
     null;
 
-  // Strict single-access lock: once an official exam has been launched or submitted, candidate cannot start it again
+  // Strict single-access lock for regular candidates; demo candidate account gets unlimited attempts
   const submittedOfficialSession = sessions.find((s) => !s.is_practice);
-  const hasSubmittedOfficial = Boolean(submittedOfficialSession);
+  const hasSubmittedOfficial =
+    !isDemoCandidate && Boolean(submittedOfficialSession);
 
-  // Resume is ONLY allowed for Practice tests, never for Official tests
+  const activeOfficialDemoSession = isDemoCandidate
+    ? sessions.find((s) => !s.is_practice && s.phase !== "submitted")
+    : undefined;
+
+  // Resume is ONLY allowed for Practice tests (and active demo attempts for the demo candidate)
   const activePracticeSession = sessions.find(
     (s) => Boolean(s.is_practice) && s.phase !== "submitted"
   );
@@ -362,11 +380,49 @@ export function CandidateDashboardClient({
                   AI-Assisted Coding &amp; Debugging Evaluation
                 </h2>
                 <p className="mt-2 text-sm leading-relaxed text-[var(--text-muted)]">
-                  Single-attempt timed evaluation covering prompt-driven code
-                  generation, automated test validation, controlled bug
-                  debugging, and token-budget optimization. Problem details
-                  unlock only after you confirm the instructions.
+                  {isDemoCandidate
+                    ? "Demo Candidate Mode: Unlimited assessment attempts are enabled. Pick the pre-written solution challenge for instant Run Tests & rotating Bug Injection demos, or a blank challenge for full prompting demos."
+                    : "Single-attempt timed evaluation covering prompt-driven code generation, automated test validation, controlled bug debugging, and token-budget optimization. Problem details unlock only after you confirm the instructions."}
                 </p>
+
+                {isDemoCandidate && challenges.length > 0 && (
+                  <div className="mt-4 space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Select Demo Challenge
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-1">
+                      {challenges.map((c) => {
+                        const isPrefilled = isPrefilledDemoChallenge(c.slug);
+                        const isSelected = primaryChallenge?.id === c.id;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => setSelectedChallengeId(c.id)}
+                            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs transition-colors ${
+                              isSelected
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                                : "border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                            }`}
+                          >
+                            <span className="font-semibold">{c.title}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                isPrefilled
+                                  ? "bg-emerald-500/15 text-emerald-500"
+                                  : "bg-[var(--surface-1)] text-[var(--text-muted)]"
+                              }`}
+                            >
+                              {isPrefilled
+                                ? "Pre-Written Code · Rotating Bug Demo"
+                                : "Blank Starter · Prompting Demo"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-5">
@@ -374,18 +430,31 @@ export function CandidateDashboardClient({
                   Languages supported: <strong>Python 3</strong>,{" "}
                   <strong>JavaScript (Node.js)</strong>
                 </span>
-                <button
-                  type="button"
-                  disabled={!primaryChallenge}
-                  onClick={() => {
-                    setShowInstructions(true);
-                    setAgreedRules(false);
-                  }}
-                  className="btn-tactile inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-semibold text-[var(--accent-fg)] shadow-sm hover:opacity-95 disabled:opacity-50 sm:w-auto"
-                >
-                  <Play className="h-4 w-4" />
-                  Review Instructions &amp; Start Test
-                </button>
+                <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+                  {activeOfficialDemoSession && (
+                    <Link
+                      href={`/assess/${activeOfficialDemoSession.id}`}
+                      className="btn-tactile inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3 text-xs font-semibold text-[var(--accent)] sm:w-auto"
+                    >
+                      Resume Active Attempt
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!primaryChallenge}
+                    onClick={() => {
+                      setShowInstructions(true);
+                      setAgreedRules(false);
+                    }}
+                    className="btn-tactile inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-semibold text-[var(--accent-fg)] shadow-sm hover:opacity-95 disabled:opacity-50 sm:w-auto"
+                  >
+                    <Play className="h-4 w-4" />
+                    {isDemoCandidate
+                      ? "Review & Start New Attempt"
+                      : "Review Instructions & Start Test"}
+                  </button>
+                </div>
               </div>
             </>
           )}

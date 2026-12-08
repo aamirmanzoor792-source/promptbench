@@ -24,10 +24,15 @@ import {
   Calendar,
   Bug,
   ClipboardList,
+  Play,
 } from "lucide-react";
 import { formatNumber } from "@/lib/utils";
+import {
+  isDemoCandidateEmail,
+  isPrefilledDemoChallenge,
+} from "@/lib/demo-candidate";
 
-import type { UserRole } from "@/types/assessment";
+import type { SupportedLanguage, UserRole } from "@/types/assessment";
 
 interface CandidateSessionRow {
   id: string;
@@ -56,6 +61,15 @@ interface CandidateSessionRow {
     | null;
 }
 
+interface DemoChallengeOption {
+  id: string;
+  slug: string;
+  title: string;
+  difficulty: string;
+  time_limit_minutes: number;
+  token_budget: number;
+}
+
 interface ProfileClientProps {
   profile: {
     id: string;
@@ -71,6 +85,7 @@ interface ProfileClientProps {
     totalTokensSaved: number;
   };
   sessions?: CandidateSessionRow[];
+  demoChallenges?: DemoChallengeOption[];
 }
 
 function maskEmail(email: string): string {
@@ -86,8 +101,18 @@ export function ProfileClient({
   profile,
   stats,
   sessions = [],
+  demoChallenges = [],
 }: ProfileClientProps) {
   const router = useRouter();
+  const isDemoCandidate = isDemoCandidateEmail(profile.email);
+  const [demoLang, setDemoLang] = useState<SupportedLanguage>("python");
+  const [demoChallengeId, setDemoChallengeId] = useState<string>(
+    demoChallenges.find((c) => isPrefilledDemoChallenge(c.slug))?.id ||
+      demoChallenges[0]?.id ||
+      ""
+  );
+  const [launchingDemo, setLaunchingDemo] = useState(false);
+  const [demoError, setDemoError] = useState<string | null>(null);
   const [fullName, setFullName] = useState(profile.full_name || "");
   const [showEmail, setShowEmail] = useState(false);
   const [savingName, setSavingName] = useState(false);
@@ -107,6 +132,33 @@ export function ProfileClient({
     decision: "passed" | "rejected" | null;
     notes: string;
   } | null>(null);
+
+  async function handleLaunchDemoAttempt() {
+    if (!demoChallengeId || launchingDemo) return;
+    setDemoError(null);
+    setLaunchingDemo(true);
+    try {
+      const res = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challenge_id: demoChallengeId,
+          language: demoLang,
+          is_practice: false,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setDemoError(data.error || "Could not start demo assessment.");
+        setLaunchingDemo(false);
+        return;
+      }
+      router.push(`/assess/${data.session.id}`);
+    } catch {
+      setDemoError("Network error launching demo assessment.");
+      setLaunchingDemo(false);
+    }
+  }
 
   async function handleUpdateName(e: React.FormEvent) {
     e.preventDefault();
@@ -333,6 +385,86 @@ export function ProfileClient({
         ))}
       </div>
 
+      {/* Demo Candidate Multi-Attempt Launcher (strictly for candidate@promptbench.ai) */}
+      {profile.role === "candidate" &&
+        isDemoCandidate &&
+        demoChallenges.length > 0 && (
+          <div className="surface-card mt-8 rounded-2xl border-[var(--accent-border)] p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-500 ring-1 ring-emerald-500/30">
+                  <Sparkles className="h-3 w-3" />
+                  Demo Candidate Mode · Unlimited Attempts
+                </span>
+                <h2 className="mt-2 text-lg font-bold text-[var(--text-primary)]">
+                  Start New Demo Assessment
+                </h2>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  Launch multiple official assessment attempts for live demos.{" "}
+                  <strong>Sliding Window API Rate Limiter</strong> opens with
+                  working code pre-written and injects a{" "}
+                  <strong>different bug each attempt</strong>.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {(["python", "javascript"] as SupportedLanguage[]).map((l) => (
+                  <button
+                    key={l}
+                    type="button"
+                    onClick={() => setDemoLang(l)}
+                    className={`btn-tactile rounded-lg px-3 py-1.5 text-xs font-semibold capitalize ${
+                      demoLang === l
+                        ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                        : "border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {l}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {demoError && (
+              <div className="mt-3 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-500">
+                {demoError}
+              </div>
+            )}
+
+            <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center">
+              <select
+                value={demoChallengeId}
+                onChange={(e) => setDemoChallengeId(e.target.value)}
+                className="flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              >
+                {demoChallenges.map((c) => {
+                  const prefilled = isPrefilledDemoChallenge(c.slug);
+                  return (
+                    <option key={c.id} value={c.id}>
+                      {c.title} ({c.difficulty}) —{" "}
+                      {prefilled
+                        ? "Pre-Written Code · Rotating Bug Injection"
+                        : "Blank Starter · Prompting Demo"}
+                    </option>
+                  );
+                })}
+              </select>
+              <button
+                type="button"
+                disabled={launchingDemo || !demoChallengeId}
+                onClick={handleLaunchDemoAttempt}
+                className="btn-tactile inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-xs font-semibold text-[var(--accent-fg)] shadow-sm hover:opacity-95 disabled:opacity-50"
+              >
+                {launchingDemo ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                Start Demo Assessment
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Candidate Assessment History & Status (moved from Start Test page) */}
       {profile.role === "candidate" && (
         <div className="mt-8">
@@ -342,7 +474,9 @@ export function ProfileClient({
               Assessment History &amp; Score Status
             </h2>
             <span className="text-xs text-[var(--text-muted)]">
-              Official tests are single-attempt · Practice sandboxes can be resumed
+              {isDemoCandidate
+                ? "Demo Candidate Account · Unlimited assessment attempts enabled"
+                : "Official tests are single-attempt · Practice sandboxes can be resumed"}
             </span>
           </div>
 
@@ -506,12 +640,12 @@ export function ProfileClient({
                                 {isPractice ? "Completed" : "Submitted · Locked"}
                               </span>
                             )
-                          ) : isPractice ? (
+                          ) : isPractice || isDemoCandidate ? (
                             <Link
                               href={`/assess/${s.id}`}
                               className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-500 hover:underline"
                             >
-                              Resume Practice
+                              {isPractice ? "Resume Practice" : "Resume Demo"}
                               <ArrowRight className="h-3.5 w-3.5" />
                             </Link>
                           ) : (

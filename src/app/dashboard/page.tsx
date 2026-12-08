@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { createServerSupabase } from "@/lib/supabase/server";
 import { Navbar } from "@/components/Navbar";
 import { CandidateDashboardClient } from "@/components/CandidateDashboardClient";
+import { isDemoCandidateEmail } from "@/lib/demo-candidate";
 import type { Challenge } from "@/types/assessment";
 
 export default async function DashboardPage() {
@@ -68,6 +69,7 @@ export default async function DashboardPage() {
         sessions={(sessions ?? []) as never[]}
         isAssignedScoped={isAssignedScoped}
         assignedTrack={appRecord?.track || null}
+        isDemoCandidate={isDemoCandidateEmail(profile?.email || user.email)}
       />
     </div>
   );

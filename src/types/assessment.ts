@@ -24,6 +24,9 @@ export interface BugInjectionRule {
     pattern: string;
     replacement: string;
     flags?: string;
+    title?: string;
+    description?: string;
+    hint?: string;
   }>;
   /** Fallback buggy wrapper/snippet if candidate's code structure doesn't match regex mutations */
   fallback_bug_instruction: string;

@@ -28,13 +28,47 @@ export async function injectControlledBug(params: {
   language: SupportedLanguage;
   rule: BugInjectionRule;
   testCases: TestCase[];
+  variantSeed?: number;
+  avoidBugTitles?: string[];
 }): Promise<BugInjectionResult> {
-  const { workingCode, language, rule, testCases } = params;
+  const { workingCode, language, rule, testCases, variantSeed, avoidBugTitles } =
+    params;
   const debugTests = testCases.filter((tc) => tc.visibility === "debug");
-  const verifySuite = debugTests.length > 0 ? debugTests : testCases;
+  const publicTests = testCases.filter((tc) => tc.visibility === "public");
+  const visibleSuite = [...debugTests, ...publicTests];
+  const verifySuite = visibleSuite.length > 0 ? visibleSuite : testCases;
+
+  // Build ordered mutations list (supports rotation + avoiding recent bugs for demo runs)
+  const rawMutations = rule.mutations || [];
+  let orderedMutations = rawMutations;
+  if (rawMutations.length > 1 && (typeof variantSeed === "number" || (avoidBugTitles && avoidBugTitles.length > 0))) {
+    const startIdx =
+      typeof variantSeed === "number"
+        ? ((variantSeed % rawMutations.length) + rawMutations.length) %
+          rawMutations.length
+        : 0;
+    const rotated = [
+      ...rawMutations.slice(startIdx),
+      ...rawMutations.slice(0, startIdx),
+    ];
+    if (avoidBugTitles && avoidBugTitles.length > 0) {
+      const avoidSet = new Set(
+        avoidBugTitles.map((t) => t.trim().toLowerCase())
+      );
+      const preferred = rotated.filter(
+        (m) => !avoidSet.has((m.title || rule.title).trim().toLowerCase())
+      );
+      const deferred = rotated.filter((m) =>
+        avoidSet.has((m.title || rule.title).trim().toLowerCase())
+      );
+      orderedMutations = [...preferred, ...deferred];
+    } else {
+      orderedMutations = rotated;
+    }
+  }
 
   // 1. Try deterministic regex mutation rules first (zero tokens, 100% reproducible)
-  for (const m of rule.mutations || []) {
+  for (const m of orderedMutations) {
     try {
       const regex = new RegExp(m.pattern, m.flags || "g");
       if (regex.test(workingCode)) {
@@ -49,9 +83,9 @@ export async function injectControlledBug(params: {
           if (failing && failing.status !== "Runtime Error") {
             return {
               mutatedCode: candidateBugCode,
-              bugTitle: rule.title,
-              bugDescription: rule.description,
-              bugHint: rule.hint,
+              bugTitle: m.title || rule.title,
+              bugDescription: m.description || rule.description,
+              bugHint: m.hint || rule.hint,
               method: "deterministic_rule",
               verifiedFailingTest: failing.name,
             };
@@ -74,6 +108,11 @@ export async function injectControlledBug(params: {
           `- Modify ONLY 1 to 2 lines of the candidate's existing logic. Do NOT rewrite, refactor, or rename variables/functions.`,
           `- Every other line of the candidate's submitted code MUST remain identical.`,
           `- Target bug instruction: ${rule.fallback_bug_instruction}`,
+          ...(avoidBugTitles && avoidBugTitles.length > 0
+            ? [
+                `- Do NOT repeat these previously injected bugs: ${avoidBugTitles.join("; ")}. Choose a different realistic bug.`,
+              ]
+            : []),
           `- Do NOT add comments revealing the bug. Return ONLY the mutated ${language} code inside a \`\`\`${language} block.`,
           `\n\`\`\`${language}\n${workingCode}\n\`\`\``,
         ].join("\n"),

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createServerSupabase } from "@/lib/supabase/server";
 import { injectControlledBug } from "@/lib/engines/bug-injector";
 import { executeTestCases } from "@/lib/engines/executor";
+import { isDemoCandidateEmail } from "@/lib/demo-candidate";
 import type {
   CandidateSession,
   Challenge,
@@ -89,11 +90,33 @@ export async function POST(
     }
   }
 
+  let variantSeed: number | undefined;
+  let avoidBugTitles: string[] | undefined;
+  if (isDemoCandidateEmail(session.candidate_email) && session.user_id) {
+    const { data: priorSessions } = await supabase
+      .from("candidate_sessions")
+      .select("id, injected_bug_description")
+      .eq("user_id", session.user_id)
+      .eq("challenge_id", session.challenge_id)
+      .neq("id", session.id)
+      .order("started_at", { ascending: false });
+
+    const prior = priorSessions ?? [];
+    variantSeed = prior.length;
+    const maxAvoid = Math.max(1, (rule.mutations?.length ?? 1) - 1);
+    avoidBugTitles = prior
+      .map((s) => s.injected_bug_description?.split(":")[0]?.trim())
+      .filter((t): t is string => Boolean(t))
+      .slice(0, maxAvoid);
+  }
+
   const injection = await injectControlledBug({
     workingCode,
     language: session.language,
     rule,
     testCases: tests,
+    variantSeed,
+    avoidBugTitles,
   });
 
   // Immediately run public + debug tests on the newly injected buggy code so candidate sees the failure right away

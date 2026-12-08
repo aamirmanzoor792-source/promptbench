@@ -1,14 +1,16 @@
 import Link from "next/link";
 import { redirect, notFound } from "next/navigation";
-import { createServerSupabase } from "@/lib/supabase/server";
+import { createAdminSupabase, createServerSupabase } from "@/lib/supabase/server";
 import { Navbar } from "@/components/Navbar";
 import { ScorecardView } from "@/components/ScorecardView";
 import { EvaluatorNotesCard } from "@/components/EvaluatorNotesCard";
 import { ReleaseScoreButton } from "@/components/ReleaseScoreButton";
+import { ProctoringPlaybackPanel } from "@/components/ProctoringPlaybackPanel";
 import { ArrowLeft, ShieldAlert, MessageSquare, Code2 } from "lucide-react";
 import type {
   CodeRevision,
   IntegrityEvent,
+  ProctoringRecordingRow,
   PromptTurn,
   Scorecard,
 } from "@/types/assessment";
@@ -52,6 +54,7 @@ export default async function AdminSessionReviewPage({
     { data: turns },
     { data: revisions },
     { data: integrityEvents },
+    { data: proctoringRecordings },
   ] = await Promise.all([
     supabase.from("scorecards").select("*").eq("session_id", id).maybeSingle(),
     supabase
@@ -69,7 +72,67 @@ export default async function AdminSessionReviewPage({
       .select("*")
       .eq("session_id", id)
       .order("created_at", { ascending: true }),
+    supabase
+      .from("proctoring_recordings")
+      .select("*")
+      .eq("session_id", id)
+      .order("chunk_index", { ascending: true }),
   ]);
+
+  const recordingRows = (proctoringRecordings ?? []) as ProctoringRecordingRow[];
+  const eventRows = (integrityEvents ?? []) as IntegrityEvent[];
+
+  // Generate 1-hour signed URLs for private proctoring video chunks & anomaly snapshots
+  let storageClient = supabase;
+  try {
+    storageClient = createAdminSupabase();
+  } catch {
+    // Fall back to authenticated user client (RLS allows admin/evaluator SELECT)
+  }
+
+  const recordingPaths = recordingRows.map((r) => r.storage_path);
+  const snapshotPaths = eventRows
+    .map((ev) => ev.snapshot_path)
+    .filter((p): p is string => Boolean(p));
+
+  const [signedRecRes, signedSnapRes] = await Promise.all([
+    recordingPaths.length > 0
+      ? storageClient.storage
+          .from("proctoring-recordings")
+          .createSignedUrls(recordingPaths, 3600)
+      : Promise.resolve({ data: null, error: null }),
+    snapshotPaths.length > 0
+      ? storageClient.storage
+          .from("proctoring-snapshots")
+          .createSignedUrls(snapshotPaths, 3600)
+      : Promise.resolve({ data: null, error: null }),
+  ]);
+
+  const recUrlMap = new Map<string, string>();
+  for (const item of signedRecRes.data ?? []) {
+    if (item.path && item.signedUrl) {
+      recUrlMap.set(item.path, item.signedUrl);
+    }
+  }
+
+  const snapUrlMap = new Map<string, string>();
+  for (const item of signedSnapRes.data ?? []) {
+    if (item.path && item.signedUrl) {
+      snapUrlMap.set(item.path, item.signedUrl);
+    }
+  }
+
+  const recordingsWithUrls = recordingRows.map((r) => ({
+    ...r,
+    signedUrl: recUrlMap.get(r.storage_path) ?? null,
+  }));
+
+  const eventsWithSnapshots = eventRows.map((ev) => ({
+    ...ev,
+    snapshotUrl: ev.snapshot_path
+      ? snapUrlMap.get(ev.snapshot_path) ?? null
+      : null,
+  }));
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -149,6 +212,13 @@ export default async function AdminSessionReviewPage({
             not been scored yet.
           </div>
         )}
+
+        {/* Candidate Webcam & Microphone Playback + Proctoring Timeline */}
+        <ProctoringPlaybackPanel
+          sessionId={session.id}
+          recordings={recordingsWithUrls}
+          events={eventsWithSnapshots}
+        />
 
         {/* Prompt History & Per-Turn Token Telemetry */}
         <section className="surface-card rounded-2xl p-6">

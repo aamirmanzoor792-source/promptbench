@@ -165,8 +165,34 @@ export interface IntegrityEvent {
     | "bug_injected"
     | "budget_warning"
     | "budget_exceeded"
-    | "session_submitted";
+    | "session_submitted"
+    | "FACE_MISSING"
+    | "MULTIPLE_FACES"
+    | "LOOKING_AWAY"
+    | "RAPID_MOVEMENT"
+    | "CAMERA_BLOCKED"
+    | "CAMERA_DISCONNECTED"
+    | "CAMERA_PERMISSION_DENIED"
+    | "MIC_DISCONNECTED"
+    | "MIC_PERMISSION_DENIED"
+    | "LOUD_AUDIO_DETECTED"
+    | string;
+  severity?: "low" | "medium" | "high" | null;
+  confidence?: number | null;
+  session_offset_ms?: number | null;
+  snapshot_path?: string | null;
   metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ProctoringRecordingRow {
+  id: string;
+  session_id: string;
+  chunk_index: number;
+  storage_path: string;
+  mime_type: string;
+  duration_ms: number;
+  size_bytes: number;
   created_at: string;
 }
 

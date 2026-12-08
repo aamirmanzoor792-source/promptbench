@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Camera,
   CameraOff,
   ChevronDown,
   ChevronUp,
   Circle,
+  GripHorizontal,
   Mic,
   MicOff,
   RefreshCw,
@@ -41,6 +42,137 @@ export function ProctoringMonitor({
   // Request camera & microphone immediately at the start of the assessment
   const [gateDismissed, setGateDismissed] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [panelWidth, setPanelWidth] = useState<number>(256);
+  const [panelPos, setPanelPos] = useState<{ x: number; y: number } | null>(
+    null
+  );
+  const floatingCardRef = useRef<HTMLDivElement | null>(null);
+  const dragModeRef = useRef<
+    | {
+        type: "move";
+        startX: number;
+        startY: number;
+        originX: number;
+        originY: number;
+      }
+    | {
+        type: "resize-left" | "resize-right" | "resize-br" | "resize-tl";
+        startX: number;
+        startWidth: number;
+        originX: number;
+      }
+    | null
+  >(null);
+  const [draggingPanel, setDraggingPanel] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!draggingPanel) return;
+
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor =
+      draggingPanel === "move"
+        ? "move"
+        : draggingPanel === "resize-br" || draggingPanel === "resize-tl"
+        ? "nwse-resize"
+        : "ew-resize";
+
+    const onPointerMove = (e: PointerEvent) => {
+      const mode = dragModeRef.current;
+      if (!mode) return;
+
+      if (mode.type === "move") {
+        const card = floatingCardRef.current;
+        const w = card?.offsetWidth ?? panelWidth;
+        const h = card?.offsetHeight ?? 200;
+        const nextX = Math.max(
+          8,
+          Math.min(window.innerWidth - w - 8, mode.originX + (e.clientX - mode.startX))
+        );
+        const nextY = Math.max(
+          8,
+          Math.min(window.innerHeight - h - 8, mode.originY + (e.clientY - mode.startY))
+        );
+        setPanelPos({ x: nextX, y: nextY });
+      } else {
+        const dx = e.clientX - mode.startX;
+        const deltaW =
+          mode.type === "resize-left" || mode.type === "resize-tl" ? -dx : dx;
+        const clampedW = Math.max(200, Math.min(480, mode.startWidth + deltaW));
+        setPanelWidth(clampedW);
+        if (
+          (mode.type === "resize-left" || mode.type === "resize-tl") &&
+          panelPos
+        ) {
+          const appliedDelta = clampedW - mode.startWidth;
+          setPanelPos((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  x: Math.max(8, mode.originX - appliedDelta),
+                }
+              : prev
+          );
+        }
+      }
+    };
+
+    const onPointerUp = () => {
+      dragModeRef.current = null;
+      setDraggingPanel(null);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [draggingPanel, panelPos, panelWidth]);
+
+  function startPanelMove(e: React.PointerEvent) {
+    if ((e.target as HTMLElement).closest("button")) return;
+    const card = floatingCardRef.current;
+    if (!card) return;
+    e.preventDefault();
+    const rect = card.getBoundingClientRect();
+    const originX = panelPos ? panelPos.x : rect.left;
+    const originY = panelPos ? panelPos.y : rect.top;
+    if (!panelPos) {
+      setPanelPos({ x: rect.left, y: rect.top });
+    }
+    dragModeRef.current = {
+      type: "move",
+      startX: e.clientX,
+      startY: e.clientY,
+      originX,
+      originY,
+    };
+    setDraggingPanel("move");
+  }
+
+  function startPanelResize(
+    type: "resize-left" | "resize-right" | "resize-br" | "resize-tl",
+    e: React.PointerEvent
+  ) {
+    const card = floatingCardRef.current;
+    if (!card) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = card.getBoundingClientRect();
+    dragModeRef.current = {
+      type,
+      startX: e.clientX,
+      startWidth: rect.width,
+      originX: rect.left,
+    };
+    setDraggingPanel(type);
+  }
 
   const {
     videoRef,
@@ -161,11 +293,48 @@ export function ProctoringMonitor({
         </div>
       )}
 
-      {/* Compact floating monitor during the assessment */}
+      {/* Compact movable & resizable floating monitor during the assessment */}
       {!showGateModal && (
-        <div className="fixed bottom-4 right-4 z-40 w-64 overflow-hidden rounded-xl border border-slate-700/80 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur">
-          <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
+        <div
+          ref={floatingCardRef}
+          style={{
+            width: `${panelWidth}px`,
+            ...(panelPos
+              ? { left: `${panelPos.x}px`, top: `${panelPos.y}px` }
+              : { right: "16px", bottom: "16px" }),
+          }}
+          className="fixed z-40 overflow-hidden rounded-xl border border-slate-700/80 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur"
+        >
+          {/* Left & Right edge resize handles (double-sided horizontal arrow) */}
+          <div
+            onPointerDown={(e) => startPanelResize("resize-left", e)}
+            title="Drag to resize"
+            className="absolute inset-y-2 left-0 z-20 w-1.5 cursor-ew-resize"
+          />
+          <div
+            onPointerDown={(e) => startPanelResize("resize-right", e)}
+            title="Drag to resize"
+            className="absolute inset-y-2 right-0 z-20 w-1.5 cursor-ew-resize"
+          />
+          {/* Top-left & bottom-right diagonal resize handles (double-sided diagonal arrow) */}
+          <div
+            onPointerDown={(e) => startPanelResize("resize-tl", e)}
+            title="Drag to resize"
+            className="absolute left-0 top-0 z-30 h-3 w-3 cursor-nwse-resize"
+          />
+          <div
+            onPointerDown={(e) => startPanelResize("resize-br", e)}
+            title="Drag to resize"
+            className="absolute bottom-0 right-0 z-30 h-3 w-3 cursor-nwse-resize"
+          />
+
+          <div
+            onPointerDown={startPanelMove}
+            title="Drag to move proctoring window"
+            className="flex cursor-move select-none items-center justify-between border-b border-slate-800 px-3 py-2"
+          >
             <div className="flex items-center gap-2 text-xs font-medium">
+              <GripHorizontal className="h-3.5 w-3.5 text-slate-500" />
               {isRecording ? (
                 <Circle className="h-2.5 w-2.5 animate-pulse fill-rose-500 text-rose-500" />
               ) : (

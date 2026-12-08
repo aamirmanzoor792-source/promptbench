@@ -122,6 +122,14 @@ export function AssessmentWorkspace({
   const [expandedPane, setExpandedPane] = useState<
     "none" | "left" | "center" | "right"
   >("none");
+  const workspaceContainerRef = useRef<HTMLDivElement | null>(null);
+  const centerPaneRef = useRef<HTMLElement | null>(null);
+  const [leftWidthPct, setLeftWidthPct] = useState<number>(25);
+  const [rightWidthPct, setRightWidthPct] = useState<number>(32);
+  const [consoleHeightPx, setConsoleHeightPx] = useState<number>(224);
+  const [activeDrag, setActiveDrag] = useState<
+    "left" | "right" | "console" | null
+  >(null);
   const [mobilePane, setMobilePane] = useState<"left" | "center" | "right">(
     "center"
   );
@@ -344,6 +352,56 @@ export function AssessmentWorkspace({
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [turns]);
+
+  // Pointer-driven pane & test-console resizing with locked double-sided resize cursor
+  useEffect(() => {
+    if (!activeDrag) return;
+
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor =
+      activeDrag === "console" ? "row-resize" : "col-resize";
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (activeDrag === "left" || activeDrag === "right") {
+        const container = workspaceContainerRef.current;
+        if (!container) return;
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0) return;
+
+        if (activeDrag === "left") {
+          const rawPct = ((e.clientX - rect.left) / rect.width) * 100;
+          const maxLeft = showRightPane ? Math.min(55, 75 - rightWidthPct) : 65;
+          setLeftWidthPct(Math.max(15, Math.min(maxLeft, rawPct)));
+        } else {
+          const rawPct = ((rect.right - e.clientX) / rect.width) * 100;
+          const maxRight = showLeftPane ? Math.min(55, 75 - leftWidthPct) : 65;
+          setRightWidthPct(Math.max(18, Math.min(maxRight, rawPct)));
+        }
+      } else if (activeDrag === "console") {
+        const center = centerPaneRef.current;
+        if (!center) return;
+        const rect = center.getBoundingClientRect();
+        const rawHeight = rect.bottom - e.clientY;
+        const maxHeight = Math.min(520, Math.round(rect.height * 0.7));
+        setConsoleHeightPx(Math.max(96, Math.min(maxHeight, rawHeight)));
+      }
+    };
+
+    const stopDrag = () => setActiveDrag(null);
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", stopDrag);
+    window.addEventListener("pointercancel", stopDrag);
+    return () => {
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", stopDrag);
+      window.removeEventListener("pointercancel", stopDrag);
+    };
+  }, [activeDrag, leftWidthPct, rightWidthPct, showLeftPane, showRightPane]);
 
   async function handleCompressPrompt() {
     if (!promptInput.trim() || compressing) return;
@@ -822,20 +880,6 @@ export function AssessmentWorkspace({
   const visibleRight =
     expandedPane === "right" || (expandedPane === "none" && showRightPane);
 
-  const leftSpan = expandedPane === "left" ? "lg:col-span-12" : "lg:col-span-3";
-  const rightSpan =
-    expandedPane === "right" ? "lg:col-span-12" : "lg:col-span-4";
-  const centerSpan =
-    expandedPane === "center"
-      ? "lg:col-span-12"
-      : showLeftPane && showRightPane
-      ? "lg:col-span-5"
-      : showLeftPane
-      ? "lg:col-span-9"
-      : showRightPane
-      ? "lg:col-span-8"
-      : "lg:col-span-12";
-
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] lg:h-[100dvh] lg:overflow-hidden">
       {/* Exit Confirmation Modal for Single-Attempt Official Exams */}
@@ -1132,17 +1176,29 @@ export function AssessmentWorkspace({
         ))}
       </div>
 
-      {/* Main Collapsible 3-Pane IDE */}
-      <div className="flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-12">
+      {/* Main Collapsible & Resizable 3-Pane IDE */}
+      <div
+        ref={workspaceContainerRef}
+        className="flex min-h-0 flex-1 flex-col lg:flex-row lg:overflow-hidden"
+      >
         {/* LEFT PANE */}
         {visibleLeft && (
         <aside
           onCopy={(e) => e.preventDefault()}
           onCut={(e) => e.preventDefault()}
           onContextMenu={(e) => e.preventDefault()}
+          style={
+            expandedPane === "left"
+              ? undefined
+              : ({ "--left-w": `${leftWidthPct}%` } as React.CSSProperties)
+          }
           className={`${
             mobilePane === "left" ? "flex" : "hidden lg:flex"
-          } ${leftSpan} min-h-0 min-w-0 flex-1 select-none flex-col border-b border-[var(--border-subtle)] bg-[var(--surface-1)] lg:border-b-0 lg:border-r`}
+          } ${
+            expandedPane === "left"
+              ? "flex-1 lg:w-full"
+              : "flex-1 lg:w-[var(--left-w)] lg:flex-none"
+          } min-h-0 min-w-0 select-none flex-col border-b border-[var(--border-subtle)] bg-[var(--surface-1)] lg:border-b-0`}
         >
           <div className="flex items-center border-b border-[var(--border-subtle)] text-xs font-medium">
             <button
@@ -1262,12 +1318,36 @@ export function AssessmentWorkspace({
         </aside>
         )}
 
+        {/* VERTICAL RESIZE SPLITTER: Left ↔ Center */}
+        {expandedPane === "none" &&
+          visibleLeft &&
+          (visibleCenter || visibleRight) && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize problem panel"
+              title="Drag to resize · Double-click to reset"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setActiveDrag("left");
+              }}
+              onDoubleClick={() => setLeftWidthPct(25)}
+              className={`group relative z-20 hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)] lg:flex ${
+                activeDrag === "left" ? "bg-[var(--accent)]" : ""
+              }`}
+            >
+              <div className="absolute inset-y-0 -left-1.5 -right-1.5 cursor-col-resize" />
+              <div className="h-8 w-0.5 rounded-full bg-[var(--text-muted)]/50 transition-colors group-hover:bg-white" />
+            </div>
+          )}
+
         {/* CENTER PANE */}
         {visibleCenter && (
         <section
+          ref={centerPaneRef}
           className={`${
             mobilePane === "center" ? "flex" : "hidden lg:flex"
-          } ${centerSpan} min-h-[520px] min-w-0 flex-1 flex-col border-b border-[var(--border-subtle)] lg:min-h-0 lg:border-b-0 lg:border-r`}
+          } min-h-[520px] min-w-0 flex-1 flex-col border-b border-[var(--border-subtle)] lg:min-h-0 lg:border-b-0`}
         >
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2">
             <span className="font-mono text-xs text-[var(--text-secondary)]">
@@ -1374,8 +1454,30 @@ export function AssessmentWorkspace({
             />
           </div>
 
+          {/* HORIZONTAL RESIZE SPLITTER: Code Editor ↕ Test Execution Results */}
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize test results panel"
+            title="Drag to resize · Double-click to reset"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              setActiveDrag("console");
+            }}
+            onDoubleClick={() => setConsoleHeightPx(224)}
+            className={`group relative z-20 flex h-1.5 shrink-0 cursor-row-resize items-center justify-center bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)] ${
+              activeDrag === "console" ? "bg-[var(--accent)]" : ""
+            }`}
+          >
+            <div className="absolute inset-x-0 -top-1.5 -bottom-1.5 cursor-row-resize" />
+            <div className="h-0.5 w-8 rounded-full bg-[var(--text-muted)]/50 transition-colors group-hover:bg-white" />
+          </div>
+
           {/* Bottom Execution Console */}
-          <div className="h-56 shrink-0 overflow-y-auto border-t border-[var(--border-subtle)] bg-[var(--surface-1)] p-3">
+          <div
+            style={{ height: `${consoleHeightPx}px` }}
+            className="shrink-0 overflow-y-auto bg-[var(--surface-1)] p-3"
+          >
             <div className="mb-2 flex items-center justify-between">
               <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
                 Test Execution Results
@@ -1456,12 +1558,42 @@ export function AssessmentWorkspace({
         </section>
         )}
 
+        {/* VERTICAL RESIZE SPLITTER: Center ↔ Right */}
+        {expandedPane === "none" && visibleRight && visibleCenter && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize AI assistant panel"
+            title="Drag to resize · Double-click to reset"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              setActiveDrag("right");
+            }}
+            onDoubleClick={() => setRightWidthPct(32)}
+            className={`group relative z-20 hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)] lg:flex ${
+              activeDrag === "right" ? "bg-[var(--accent)]" : ""
+            }`}
+          >
+            <div className="absolute inset-y-0 -left-1.5 -right-1.5 cursor-col-resize" />
+            <div className="h-8 w-0.5 rounded-full bg-[var(--text-muted)]/50 transition-colors group-hover:bg-white" />
+          </div>
+        )}
+
         {/* RIGHT PANE: Token Meter + Multi-Provider AI Chat + Compression */}
         {visibleRight && (
         <aside
+          style={
+            expandedPane === "right"
+              ? undefined
+              : ({ "--right-w": `${rightWidthPct}%` } as React.CSSProperties)
+          }
           className={`${
             mobilePane === "right" ? "flex" : "hidden lg:flex"
-          } ${rightSpan} min-h-[480px] min-w-0 flex-1 flex-col bg-[var(--surface-1)] lg:min-h-0`}
+          } ${
+            expandedPane === "right"
+              ? "flex-1 lg:w-full"
+              : "flex-1 lg:w-[var(--right-w)] lg:flex-none"
+          } min-h-[480px] min-w-0 flex-col bg-[var(--surface-1)] lg:min-h-0`}
         >
           <TokenBudgetMeter
             tokensUsed={session.tokens_used}

@@ -12,8 +12,13 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const JUDGE0_LANG_IDS: Record<SupportedLanguage, number> = {
-  python: 71, // Python 3.8.1+
-  javascript: 63, // JavaScript (Node.js)
+  python: 100, // Python 3.12.5 (supports PEP 585 list[dict] / list[bool] type hints)
+  javascript: 102, // JavaScript (Node.js 22.08.0)
+};
+
+const LEGACY_JUDGE0_LANG_IDS: Record<SupportedLanguage, number> = {
+  python: 71, // Python 3.8.1 fallback for older Judge0 instances
+  javascript: 63, // JavaScript (Node.js 12.14.0) fallback
 };
 
 function normalizeOutput(s: string | null | undefined): string {
@@ -62,22 +67,37 @@ async function runViaJudge0(
   }
 
   const startTime = Date.now();
-  const submissions = testCases.map((tc) => ({
-    language_id: JUDGE0_LANG_IDS[language],
-    source_code: code,
-    stdin: tc.input,
-    cpu_time_limit: 3,
-    wall_time_limit: 5,
-  }));
+  const buildBatch = (langId: number) =>
+    testCases.map((tc) => ({
+      language_id: langId,
+      source_code: code,
+      stdin: tc.input,
+      cpu_time_limit: 3,
+      wall_time_limit: 5,
+    }));
 
-  const submitRes = await fetch(
+  let submitRes = await fetch(
     `${baseUrl}/submissions/batch?base64_encoded=false`,
     {
       method: "POST",
       headers,
-      body: JSON.stringify({ submissions }),
+      body: JSON.stringify({ submissions: buildBatch(JUDGE0_LANG_IDS[language]) }),
     }
   );
+
+  // Fallback to legacy language IDs if a self-hosted Judge0 instance does not have 100/102
+  if (submitRes.status === 422) {
+    submitRes = await fetch(
+      `${baseUrl}/submissions/batch?base64_encoded=false`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          submissions: buildBatch(LEGACY_JUDGE0_LANG_IDS[language]),
+        }),
+      }
+    );
+  }
 
   if (!submitRes.ok) {
     throw new Error(`Judge0 batch submit failed: HTTP ${submitRes.status}`);

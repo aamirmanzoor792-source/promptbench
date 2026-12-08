@@ -55,6 +55,7 @@ export function ProctoringMonitor({
   } = useProctoring({
     sessionId,
     enabled: !isSubmitted,
+    trackAudioLevel: !gateDismissed,
   });
 
   if (isSubmitted) return null;
@@ -85,7 +86,7 @@ export function ProctoringMonitor({
                   muted
                   playsInline
                   autoPlay
-                  className="h-full w-full -scale-x-100 object-cover"
+                  className="h-full w-full -scale-x-100 transform-gpu object-cover will-change-transform"
                 />
                 {status !== "active" && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/90 p-4 text-center text-xs text-slate-300">
@@ -187,52 +188,50 @@ export function ProctoringMonitor({
             </button>
           </div>
 
-          {!collapsed && (
-            <div className="space-y-2 p-2.5">
-              <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-slate-900">
-                <video
-                  ref={videoRef}
-                  muted
-                  playsInline
-                  autoPlay
-                  className="h-full w-full -scale-x-100 object-cover"
-                />
-              </div>
-
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span className="flex items-center gap-1">
-                  {status === "active" ? (
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                  ) : (
-                    <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
-                  )}
-                  {modelReady ? "AI Vision + Mic" : "Recording + Mic"}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <Mic className={`h-3 w-3 ${micActive ? "text-emerald-400" : "text-rose-400"}`} />
-                  {isRecording && <span className="font-medium text-rose-400">REC</span>}
-                </span>
-              </div>
-
-              {recentFlags.length > 0 && (
-                <div className="max-h-24 space-y-1 overflow-y-auto border-t border-slate-800 pt-2">
-                  {recentFlags.slice(0, 4).map((flag) => (
-                    <div
-                      key={flag.id}
-                      className="flex items-center justify-between rounded bg-slate-900/90 px-2 py-1 text-[10px]"
-                    >
-                      <span className="truncate text-amber-300">
-                        {EVENT_LABELS[flag.eventType]}
-                      </span>
-                      <span className="ml-2 shrink-0 text-slate-500">
-                        {Math.round(flag.sessionOffsetMs / 1000)}s
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
+          <div className={collapsed ? "hidden" : "space-y-2 p-2.5"}>
+            <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-slate-900">
+              <video
+                ref={videoRef}
+                muted
+                playsInline
+                autoPlay
+                className="h-full w-full -scale-x-100 transform-gpu object-cover will-change-transform"
+              />
             </div>
-          )}
+
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span className="flex items-center gap-1">
+                {status === "active" ? (
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                )}
+                {modelReady ? "AI Vision + Mic" : "Recording + Mic"}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <Mic className={`h-3 w-3 ${micActive ? "text-emerald-400" : "text-rose-400"}`} />
+                {isRecording && <span className="font-medium text-rose-400">REC</span>}
+              </span>
+            </div>
+
+            {recentFlags.length > 0 && (
+              <div className="max-h-24 space-y-1 overflow-y-auto border-t border-slate-800 pt-2">
+                {recentFlags.slice(0, 4).map((flag) => (
+                  <div
+                    key={flag.id}
+                    className="flex items-center justify-between rounded bg-slate-900/90 px-2 py-1 text-[10px]"
+                  >
+                    <span className="truncate text-amber-300">
+                      {EVENT_LABELS[flag.eventType]}
+                    </span>
+                    <span className="ml-2 shrink-0 text-slate-500">
+                      {Math.round(flag.sessionOffsetMs / 1000)}s
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </>

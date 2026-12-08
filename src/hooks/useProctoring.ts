@@ -25,10 +25,11 @@ interface UseProctoringOptions {
   enabled: boolean;
   chunkDurationMs?: number;
   sampleIntervalMs?: number;
+  trackAudioLevel?: boolean;
 }
 
 const MEDIAPIPE_WASM_URL =
-  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm";
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm";
 const FACE_LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
@@ -50,7 +51,8 @@ export function useProctoring({
   sessionId,
   enabled,
   chunkDurationMs = 10_000,
-  sampleIntervalMs = 350,
+  sampleIntervalMs = 600,
+  trackAudioLevel = true,
 }: UseProctoringOptions) {
   const [status, setStatus] = useState<ProctoringStatus>("idle");
   const [isRecording, setIsRecording] = useState(false);
@@ -61,7 +63,7 @@ export function useProctoring({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryToken, setRetryToken] = useState(0);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -69,13 +71,38 @@ export function useProctoring({
   const chunkIndexRef = useRef(0);
   const startedAtRef = useRef<number>(Date.now());
   const supabaseRef = useRef(createClient());
+  const trackAudioLevelRef = useRef(trackAudioLevel);
+  trackAudioLevelRef.current = trackAudioLevel;
+
+  const bindStreamToVideo = useCallback(
+    (el: HTMLVideoElement | null, stream: MediaStream | null) => {
+      if (!el || !stream) return;
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      if (el.paused) {
+        void el.play().catch(() => {});
+      }
+    },
+    []
+  );
+
+  const videoRef = useCallback(
+    (el: HTMLVideoElement | null) => {
+      videoElRef.current = el;
+      if (el && streamRef.current) {
+        bindStreamToVideo(el, streamRef.current);
+      }
+    },
+    [bindStreamToVideo]
+  );
 
   const retry = useCallback(() => {
     setRetryToken((n) => n + 1);
   }, []);
 
   const captureSnapshotBlob = useCallback(async (): Promise<Blob | null> => {
-    const video = videoRef.current;
+    const video = videoElRef.current;
     if (!video || video.videoWidth === 0 || video.videoHeight === 0) return null;
 
     const canvas = document.createElement("canvas");
@@ -202,12 +229,15 @@ export function useProctoring({
 
     let cancelled = false;
     let intervalId: number | null = null;
+    let modelLoadTimerId: number | null = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let faceLandmarker: any = null;
     let analyser: AnalyserNode | null = null;
     let audioSamples: Uint8Array<ArrayBuffer> | null = null;
     let loudAudioStartMs: number | null = null;
     let lastLoudAudioFlagMs = 0;
+    let lastProcessedVideoTime = -1;
+    let lastReportedAudioLevel = -1;
 
     async function start() {
       setStatus("requesting_media");
@@ -232,7 +262,12 @@ export function useProctoring({
       let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
+          video: {
+            width: { ideal: 480, max: 640 },
+            height: { ideal: 360, max: 480 },
+            frameRate: { ideal: 30, max: 30 },
+            facingMode: "user",
+          },
           audio: { echoCancellation: true, noiseSuppression: true },
         });
       } catch (err) {
@@ -259,10 +294,7 @@ export function useProctoring({
       }
 
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
-      }
+      bindStreamToVideo(videoElRef.current, stream);
 
       // Monitor video track disconnect
       const videoTrack = stream.getVideoTracks()[0];
@@ -311,7 +343,7 @@ export function useProctoring({
         }
       }
 
-      // Start chunked MediaRecorder (video + audio)
+      // Start chunked MediaRecorder (video + audio) with lightweight bitrates to avoid UI/CPU lag
       try {
         const preferredMime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
           ? "video/webm;codecs=vp8,opus"
@@ -319,9 +351,13 @@ export function useProctoring({
             ? "video/webm"
             : "";
 
-        const recorder = preferredMime
-          ? new MediaRecorder(stream, { mimeType: preferredMime })
-          : new MediaRecorder(stream);
+        const recorderOptions: MediaRecorderOptions = {
+          videoBitsPerSecond: 250_000,
+          audioBitsPerSecond: 32_000,
+          ...(preferredMime ? { mimeType: preferredMime } : {}),
+        };
+
+        const recorder = new MediaRecorder(stream, recorderOptions);
 
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) {
@@ -339,35 +375,48 @@ export function useProctoring({
 
       setStatus("active");
 
-      // Lazily load MediaPipe FaceLandmarker in browser
-      try {
-        const vision = await import("@mediapipe/tasks-vision");
-        const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+      // Defer MediaPipe FaceLandmarker load slightly so the live camera preview renders instantaneously
+      modelLoadTimerId = window.setTimeout(async () => {
         if (cancelled) return;
+        try {
+          const vision = await import("@mediapipe/tasks-vision");
+          const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+          if (cancelled) return;
 
-        faceLandmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
-          baseOptions: {
-            modelAssetPath: FACE_LANDMARKER_MODEL_URL,
-            delegate: "GPU",
-          },
-          runningMode: "VIDEO",
-          numFaces: 3,
-          outputFacialTransformationMatrixes: true,
-        });
-        if (!cancelled) setModelReady(true);
-      } catch {
-        if (!cancelled) setModelReady(false);
-      }
+          const landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: {
+              modelAssetPath: FACE_LANDMARKER_MODEL_URL,
+              delegate: "GPU",
+            },
+            runningMode: "VIDEO",
+            numFaces: 2,
+            outputFacialTransformationMatrixes: true,
+          });
+          if (cancelled) {
+            landmarker.close();
+            return;
+          }
+          faceLandmarker = landmarker;
+          setModelReady(true);
+        } catch {
+          if (!cancelled) setModelReady(false);
+        }
+      }, 150);
 
       const sampleCanvas = document.createElement("canvas");
-      sampleCanvas.width = 64;
-      sampleCanvas.height = 48;
+      sampleCanvas.width = 32;
+      sampleCanvas.height = 24;
       const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
 
       intervalId = window.setInterval(() => {
-        const video = videoRef.current;
+        const video = videoElRef.current;
         const detector = detectorRef.current;
-        if (!video || !detector || video.readyState < 2) return;
+        if (!detector) return;
+
+        // Re-bind if a newly mounted video element lost its stream reference
+        if (video && streamRef.current && video.srcObject !== streamRef.current) {
+          bindStreamToVideo(video, streamRef.current);
+        }
 
         const nowMs = Date.now();
 
@@ -381,7 +430,13 @@ export function useProctoring({
           }
           const rms = Math.sqrt(sumSq / audioSamples.length);
           const level = Math.min(100, Math.round(rms * 260));
-          setAudioLevel(level);
+          if (
+            trackAudioLevelRef.current &&
+            Math.abs(level - lastReportedAudioLevel) >= 3
+          ) {
+            lastReportedAudioLevel = level;
+            setAudioLevel(level);
+          }
 
           if (level >= 45) {
             if (loudAudioStartMs === null) {
@@ -400,6 +455,10 @@ export function useProctoring({
             loudAudioStartMs = null;
           }
         }
+
+        if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+        if (video.currentTime === lastProcessedVideoTime) return;
+        lastProcessedVideoTime = video.currentTime;
 
         let brightness = 128;
         if (sampleCtx) {
@@ -454,6 +513,7 @@ export function useProctoring({
 
     return () => {
       cancelled = true;
+      if (modelLoadTimerId !== null) window.clearTimeout(modelLoadTimerId);
       if (intervalId !== null) window.clearInterval(intervalId);
       if (faceLandmarker?.close) {
         try {
@@ -469,6 +529,7 @@ export function useProctoring({
     retryToken,
     chunkDurationMs,
     sampleIntervalMs,
+    bindStreamToVideo,
     reportFlag,
     stopProctoring,
     uploadRecordingChunk,

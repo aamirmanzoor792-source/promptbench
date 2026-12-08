@@ -10,7 +10,7 @@ An enterprise-grade AI-assisted coding assessment platform built with **Next.js 
 
 ### Demo Credentials (Hackathon Evaluation)
 
-Use the dedicated demo accounts below at [https://promptbench-beta.vercel.app/login](https://promptbench-beta.vercel.app/login) to explore all three roles immediately:
+Use the dedicated demo accounts below at [https://promptbench-beta.vercel.app/login](https://promptbench-gamma.vercel.app/login) to explore all three roles immediately:
 
 | Role | Email | Password |
 | :--- | :--- | :--- |

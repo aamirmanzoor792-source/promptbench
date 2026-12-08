@@ -4,7 +4,7 @@ An enterprise-grade AI-assisted coding assessment platform built with **Next.js 
 
 ## Live Demo & Submission Deliverables
 
-- **Live Deployed App:** [https://promptbench-beta.vercel.app](https://promptbench-beta.vercel.app)
+- **Live Deployed App:** [https://promptbench-beta.vercel.app](https://promptbench-gamma.vercel.app/)
 - **Presentation Deck:** [PromptBench_Designathon_Presentation.pptx](./PromptBench_Designathon_Presentation.pptx)
 - **Solution Architecture Abstract (PDF):** [PromptBench_Solution_Architecture_Abstract.pdf](./PromptBench_Solution_Architecture_Abstract.pdf)
 

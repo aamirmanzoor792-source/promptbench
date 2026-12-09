@@ -150,7 +150,7 @@ export async function generateWithProvider(params: {
   maxOutputTokens?: number;
 }): Promise<MultiProviderTurnResult> {
   const requested = params.requestedProvider || "auto";
-  const maxTokens = params.maxOutputTokens || 1400;
+  const maxTokens = params.maxOutputTokens || 450;
 
   const order: Array<Exclude<AIProviderId, "auto">> =
     requested === "auto"
@@ -172,6 +172,7 @@ export async function generateWithProvider(params: {
           systemInstruction: params.systemInstruction,
           messages: params.messages,
           language: params.language,
+          maxOutputTokens: maxTokens,
         });
         return { ...res, provider: "gemini" };
       }

@@ -50,7 +50,7 @@ export function resolveAdaptiveContextMode(
       mode: "ultra_lean",
       verbatimTurns: 0,
       maxReplySnippet: 220,
-      maxOutputTokens: 750,
+      maxOutputTokens: 260,
       stripCodeComments: true,
     };
   }
@@ -59,7 +59,7 @@ export function resolveAdaptiveContextMode(
       mode: "compact",
       verbatimTurns: 1,
       maxReplySnippet: 400,
-      maxOutputTokens: 1100,
+      maxOutputTokens: 360,
       stripCodeComments: false,
     };
   }
@@ -67,7 +67,7 @@ export function resolveAdaptiveContextMode(
     mode: "standard",
     verbatimTurns: 2,
     maxReplySnippet: 600,
-    maxOutputTokens: 1600,
+    maxOutputTokens: 450,
     stripCodeComments: false,
   };
 }
@@ -139,8 +139,8 @@ export function compressPromptDraft(params: {
   }
 
   // 4. Add concise output directive if not already present
-  if (compressed.length > 20 && !/concise|brief|only/i.test(compressed)) {
-    compressed = `${compressed} (Be concise; return minimal working code.)`;
+  if (compressed.length > 20 && !/concise|brief|only|snippet/i.test(compressed)) {
+    compressed = `${compressed} (Be concise; show only a short targeted snippet.)`;
     techniques.push("Added concise output constraint");
   }
 
@@ -343,27 +343,30 @@ export function buildOptimizedContext(params: {
 
   const adaptive = resolveAdaptiveContextMode(tokensUsed, tokenBudget);
 
-  // 1. Reusable system instruction (prompt-faithful & guided debugging — never leaks hidden rules)
+  // 1. Reusable system instruction (strict partial-snippet guidance — NEVER outputs full solutions)
   const systemInstruction =
     phase === "debugging"
       ? [
           `You are a guided AI debugging assistant inside PromptBench for a timed ${language} assessment.`,
           `Challenge Title: ${challenge.title} (do NOT reveal or guess unstated challenge rules).`,
           `Context Mode: ${adaptive.mode}. Be concise to preserve the candidate's token budget.`,
-          `STRICT GUIDED-DEBUGGING RULES:`,
-          `- An intentional bug was injected into the candidate's code. Your job is to evaluate and assist their debugging, NOT solve it blindly for them.`,
-          `- If the candidate's prompt is vague or lazy (e.g., "solve this bug", "fix it", "debug this", "fix everything") WITHOUT stating the failing test case, expected vs. actual behavior, or a suspected root cause/line: DO NOT return fixed code. Instead, respond in 2-3 short bullets asking them to identify the failing input/output or the specific condition they suspect is wrong.`,
-          `- Only when the candidate provides a clear diagnosis, failing case analysis, or targeted instruction, return the corrected complete runnable ${language} code inside a single \`\`\`${language} block with a 1-2 bullet explanation.`,
+          `STRICT GUIDED-DEBUGGING & SNIPPET-ONLY RULES:`,
+          `- NEVER output the full file, entire function, or stdin/stdout boilerplate. Return at most the 2–6 changed lines around the bug.`,
+          `- If the candidate's prompt is vague (e.g., "solve this bug", "fix it", "debug this", "fix everything") WITHOUT stating the failing test case, expected vs. actual behavior, or a suspected root cause/line: DO NOT return any code fix. Instead, respond in 2–3 short bullets asking them to identify the failing input/output or specific condition.`,
+          `- Only when the candidate provides a clear diagnosis, failing case analysis, or targeted question, explain the fix in 1–2 brief bullets and show ONLY a 2–6 line snippet of the corrected condition/lines inside a single \`\`\`${language} block (never the complete solution).`,
+          `- Avoid raw LaTeX like $O(1)$; write plain \`O(1)\`.`,
         ].join("\n")
       : [
-          `You are a prompt-faithful AI code generator inside PromptBench for a timed ${language} assessment.`,
+          `You are a guided AI coding assistant inside PromptBench for a timed ${language} assessment.`,
           `Challenge Title: ${challenge.title}.`,
           `Context Mode: ${adaptive.mode}. Be concise to preserve the candidate's token budget.`,
-          `STRICT PROMPT-FAITHFUL RULES:`,
-          `- Implement ONLY the logic, data structures, constraints, and edge cases explicitly specified by the candidate in their prompt.`,
-          `- Do NOT automatically infer hidden requirements, edge cases, or exact boundary semantics that the candidate forgot to mention.`,
-          `- If the candidate writes a vague one-liner (e.g., "solve this", "write the code"), do NOT give a complete optimized solution — either ask 1-2 brief clarifying questions about their desired algorithm/constraints, or produce only a basic literal draft matching what little they specified so they must test and refine their prompt.`,
-          `- When the candidate gives clear technical instructions, return runnable ${language} code (reading JSON from stdin and printing JSON to stdout) inside a single \`\`\`${language} code block, plus 2-3 brief bullets.`,
+          `STRICT PARTIAL-SNIPPET RULES (NEVER GIVE FULL SOLUTIONS):`,
+          `- NEVER provide the complete end-to-end solution, full function implementation, or stdin/stdout boilerplate in a single response — even if the candidate explicitly asks for the full code.`,
+          `- Answer ONLY the specific sub-step, data-structure operation, helper logic, or syntax question the candidate asked about.`,
+          `- Any code block MUST be a short, focused snippet of AT MOST 6–10 lines illustrating just that specific step (use placeholder comments like \`# ... integrate into your function ...\` or \`// ...\` instead of writing the rest of the solution).`,
+          `- Do NOT include \`if __name__ == "__main__":\`, \`fs.readFileSync(0, ...)\`, or full file rewrites.`,
+          `- If the candidate asks broadly to "solve the problem" or "write the whole function", refuse to give the full solution: briefly outline 2–3 high-level steps and show at most a 3–5 line micro-example of the first building block so they must write and integrate the code themselves.`,
+          `- Keep prose to 2–3 short bullets and avoid raw LaTeX like $O(1)$; write plain \`O(1)\`.`,
         ].join("\n");
 
   // 2. Adaptive history windowing + rolling summary
@@ -463,5 +466,121 @@ export function buildOptimizedContext(params: {
     contextMode: adaptive.mode,
     recommendedMaxOutputTokens: adaptive.maxOutputTokens,
     efficiencyHints,
+  };
+}
+
+function sanitizeCodeSnippet(
+  rawCode: string,
+  language: SupportedLanguage,
+  maxCodeLines: number
+): string {
+  const commentPrefix = language === "python" ? "#" : "//";
+  let lines = rawCode.replace(/\r\n/g, "\n").split("\n");
+
+  // 1. Strip stdin/stdout runner boilerplate tails
+  if (language === "python") {
+    const mainIdx = lines.findIndex((l) =>
+      /^\s*if\s+__name__\s*==\s*["']__main__["']\s*:/.test(l)
+    );
+    if (mainIdx !== -1) {
+      lines = lines.slice(0, mainIdx);
+    }
+  } else {
+    const runnerIdx = lines.findIndex((l) =>
+      /fs\.readFileSync\s*\(\s*0\b/.test(l)
+    );
+    if (runnerIdx !== -1) {
+      lines = lines.slice(0, runnerIdx);
+    }
+  }
+
+  // Trim leading/trailing blank lines
+  while (lines.length > 0 && !lines[0].trim()) lines.shift();
+  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+
+  // Count meaningful code lines (non-blank, non-comment)
+  const isCodeLine = (l: string) => {
+    const t = l.trim();
+    if (!t) return false;
+    if (language === "python" && t.startsWith("#")) return false;
+    if (language === "javascript" && t.startsWith("//")) return false;
+    return true;
+  };
+
+  const meaningfulCount = lines.filter(isCodeLine).length;
+  if (meaningfulCount <= maxCodeLines) {
+    return lines.join("\n").trim();
+  }
+
+  // If the snippet is oversized, drop leading import/require boilerplate when body lines exist
+  let startIdx = 0;
+  while (startIdx < lines.length) {
+    const t = lines[startIdx].trim();
+    const isBoilerplate =
+      !t ||
+      (language === "python" && /^(?:import\s+|from\s+\S+\s+import\s+)/.test(t)) ||
+      (language === "javascript" &&
+        /^(?:const|let|var)\s+fs\s*=\s*require\b/.test(t));
+    if (!isBoilerplate) break;
+    startIdx++;
+  }
+  const coreLines =
+    startIdx < lines.length && lines.slice(startIdx).some(isCodeLine)
+      ? lines.slice(startIdx)
+      : lines;
+
+  const kept: string[] = [];
+  let keptCodeCount = 0;
+  for (const line of coreLines) {
+    if (isCodeLine(line)) {
+      if (keptCodeCount >= maxCodeLines) break;
+      keptCodeCount++;
+    }
+    kept.push(line);
+  }
+
+  while (kept.length > 0 && !kept[kept.length - 1].trim()) kept.pop();
+  kept.push(
+    `${commentPrefix} ... [snippet capped — implement & integrate the remaining logic yourself]`
+  );
+  return kept.join("\n").trim();
+}
+
+/**
+ * Deterministic post-generation guardrail ensuring AI responses never hand out
+ * a full runnable solution in one go and stay capped to a short, targeted snippet.
+ */
+export function enforcePartialCodeSnippet(params: {
+  aiText: string;
+  extractedCode: string | null;
+  language: SupportedLanguage;
+  maxCodeLines?: number;
+}): { text: string; extractedCode: string | null } {
+  const { language, maxCodeLines = 10 } = params;
+  // Normalize raw inline LaTeX big-O like $O(1)$ -> `O(1)`
+  let sanitizedText = params.aiText.replace(/\$(O\([^$]+\))\$/g, "`$1`");
+
+  let firstSanitizedCode: string | null = null;
+  sanitizedText = sanitizedText.replace(
+    /```([a-zA-Z0-9_-]*)[ \t]*\r?\n([\s\S]*?)```/g,
+    (_full, langTag: string, body: string) => {
+      const cleaned = sanitizeCodeSnippet(body, language, maxCodeLines);
+      if (firstSanitizedCode === null && cleaned) {
+        firstSanitizedCode = cleaned;
+      }
+      const tag = langTag || language;
+      return `\`\`\`${tag}\n${cleaned}\n\`\`\``;
+    }
+  );
+
+  const sanitizedExtracted =
+    firstSanitizedCode ??
+    (params.extractedCode
+      ? sanitizeCodeSnippet(params.extractedCode, language, maxCodeLines)
+      : null);
+
+  return {
+    text: sanitizedText,
+    extractedCode: sanitizedExtracted || null,
   };
 }

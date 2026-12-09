@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { createServerSupabase } from "@/lib/supabase/server";
-import { buildOptimizedContext } from "@/lib/engines/token-optimizer";
+import {
+  buildOptimizedContext,
+  enforcePartialCodeSnippet,
+} from "@/lib/engines/token-optimizer";
 import {
   generateWithProvider,
   type AIProviderId,
@@ -120,6 +123,12 @@ export async function POST(request: Request) {
       maxOutputTokens: optimized.recommendedMaxOutputTokens,
     });
 
+    const guardedReply = enforcePartialCodeSnippet({
+      aiText: aiResult.text,
+      extractedCode: aiResult.extractedCode,
+      language: session.language,
+    });
+
     const turnTokens = aiResult.promptTokens + aiResult.completionTokens;
     const actualSaved = Math.max(
       0,
@@ -136,8 +145,8 @@ export async function POST(request: Request) {
         turn_number: turnNumber,
         phase: session.phase,
         user_prompt: body.prompt.trim(),
-        ai_response: aiResult.text,
-        extracted_code: aiResult.extractedCode,
+        ai_response: guardedReply.text,
+        extracted_code: guardedReply.extractedCode,
         prompt_tokens: aiResult.promptTokens,
         completion_tokens: aiResult.completionTokens,
         cached_tokens: aiResult.cachedTokens,

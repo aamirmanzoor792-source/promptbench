@@ -4,6 +4,7 @@ import {
   compressPromptDraft,
   analyzePromptEfficiency,
   buildOptimizedContext,
+  enforcePartialCodeSnippet,
 } from "@/lib/engines/token-optimizer";
 import type { Challenge } from "@/types/assessment";
 
@@ -103,6 +104,63 @@ describe("Token Optimization Engine", () => {
     expect(ctx.systemInstruction).not.toContain(
       "Return booleans for each request timestamp."
     );
+    expect(ctx.systemInstruction).toContain("NEVER provide the complete end-to-end solution");
+    expect(ctx.recommendedMaxOutputTokens).toBeLessThanOrEqual(450);
     expect(ctx.contextMode).toBe("standard");
+  });
+
+  it("caps oversized full-solution AI replies to a short partial snippet and strips runner boilerplate", () => {
+    const fullSolutionReply = [
+      "Use OrderedDict for $O(1)$ operations:",
+      "```python",
+      "import sys, json",
+      "from collections import OrderedDict",
+      "def run_lru(capacity, ops):",
+      "    cache = OrderedDict()",
+      "    results = []",
+      "    for op in ops:",
+      "        if op[0] == 'get':",
+      "            if op[1] in cache:",
+      "                cache.move_to_end(op[1])",
+      "                results.append(cache[op[1]])",
+      "            else:",
+      "                results.append(-1)",
+      "        else:",
+      "            cache[op[1]] = op[2]",
+      "            cache.move_to_end(op[1])",
+      "            if len(cache) > capacity:",
+      "                cache.popitem(last=False)",
+      "    return results",
+      "if __name__ == '__main__':",
+      "    d = json.loads(sys.stdin.read())",
+      "    print(json.dumps(run_lru(d['capacity'], d['ops'])))",
+      "```",
+    ].join("\n");
+
+    const guarded = enforcePartialCodeSnippet({
+      aiText: fullSolutionReply,
+      extractedCode: null,
+      language: "python",
+    });
+
+    expect(guarded.text).toContain("`O(1)`");
+    expect(guarded.text).not.toContain("$O(1)$");
+    expect(guarded.extractedCode).toBeTruthy();
+    expect(guarded.extractedCode).not.toContain("__main__");
+    expect(guarded.extractedCode).toContain("snippet capped");
+    const codeLines = guarded.extractedCode!
+      .split("\n")
+      .filter((l) => l.trim() && !l.trim().startsWith("#"));
+    expect(codeLines.length).toBeLessThanOrEqual(10);
+
+    // Short targeted snippets remain intact without truncation notice
+    const shortReply = "Use `move_to_end`:\n```python\ncache.move_to_end(key)\nif len(cache) > capacity:\n    cache.popitem(last=False)\n```";
+    const shortGuarded = enforcePartialCodeSnippet({
+      aiText: shortReply,
+      extractedCode: null,
+      language: "python",
+    });
+    expect(shortGuarded.extractedCode).toContain("cache.popitem(last=False)");
+    expect(shortGuarded.extractedCode).not.toContain("snippet capped");
   });
 });

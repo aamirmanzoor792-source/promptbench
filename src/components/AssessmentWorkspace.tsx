@@ -1840,7 +1840,7 @@ export function AssessmentWorkspace({
                     >
                       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-1.5">
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                          {session.language} suggestion (copy disabled)
+                          {session.language} partial snippet hint (copy disabled)
                         </span>
                       </div>
                       <pre className="max-h-48 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">

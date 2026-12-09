@@ -124,6 +124,7 @@ export async function generateCodingReply(params: {
   systemInstruction: string;
   messages: Array<{ role: "user" | "model"; text: string }>;
   language: SupportedLanguage;
+  maxOutputTokens?: number;
 }): Promise<GeminiTurnResult> {
   const client = getGeminiClient();
   if (!client) {
@@ -150,7 +151,7 @@ export async function generateCodingReply(params: {
           config: {
             systemInstruction: params.systemInstruction,
             temperature: 0.2,
-            maxOutputTokens: 1600,
+            maxOutputTokens: params.maxOutputTokens ?? 450,
           },
         });
 

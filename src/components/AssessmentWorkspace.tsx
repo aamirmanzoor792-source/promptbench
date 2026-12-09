@@ -135,8 +135,18 @@ export function AssessmentWorkspace({
   );
   const [showExitModal, setShowExitModal] = useState(false);
   const [tabSwitchCount, setTabSwitchCount] = useState(0);
-  const [tabWarningVisible, setTabWarningVisible] = useState(false);
+  const [proctoringGatePassed, setProctoringGatePassed] = useState(false);
+  const [lockdownModalOpen, setLockdownModalOpen] = useState(false);
+  const [lockdownReason, setLockdownReason] = useState<
+    "tab_switch" | "fullscreen_exit"
+  >("tab_switch");
+  const [autoTerminatedByViolation, setAutoTerminatedByViolation] =
+    useState(false);
   const lastTabSwitchRef = useRef<number>(0);
+  const lockdownArmedAtRef = useRef<number>(0);
+  const submitFinalRef = useRef<(redirectAfter?: boolean) => Promise<void>>(
+    async () => {}
+  );
 
   // Internal editor-only clipboard tracking (allows copy/paste inside Monaco, blocks external paste)
   const editorInstanceRef = useRef<{
@@ -301,18 +311,27 @@ export function AssessmentWorkspace({
     };
   }, [session.phase, session.is_practice]);
 
-  // Integrity listener: log tab_switched events and flag a live warning when candidate moves away
+  // Strict Fullscreen & Anti-Tab-Switch Lockdown (armed once camera/mic gate is passed)
   useEffect(() => {
-    if (session.phase === "submitted") return;
+    if (session.phase === "submitted" || !proctoringGatePassed) return;
 
-    function recordTabSwitch(reason: "tab_hidden" | "window_blur") {
+    function recordViolation(
+      reason: "tab_hidden" | "window_blur" | "fullscreen_exit"
+    ) {
+      if (autoSubmittedRef.current) return;
       const now = Date.now();
-      if (now - lastTabSwitchRef.current < 1500) return;
+      if (now < lockdownArmedAtRef.current) return;
+      if (now - lastTabSwitchRef.current < 1200) return;
       lastTabSwitchRef.current = now;
 
       setTabSwitchCount((prev) => {
         const nextCount = prev + 1;
-        setTabWarningVisible(true);
+        const shouldAutoSubmit = !session.is_practice && nextCount >= 2;
+        setLockdownReason(
+          reason === "fullscreen_exit" ? "fullscreen_exit" : "tab_switch"
+        );
+        setLockdownModalOpen(true);
+
         fetch(`/api/sessions/${session.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -323,31 +342,61 @@ export function AssessmentWorkspace({
                 at: new Date().toISOString(),
                 count: nextCount,
                 reason,
+                auto_submitted: shouldAutoSubmit,
               },
             },
           }),
         }).catch(() => {});
+
+        if (shouldAutoSubmit && !autoSubmittedRef.current) {
+          autoSubmittedRef.current = true;
+          setAutoTerminatedByViolation(true);
+          void submitFinalRef.current(true);
+        }
+
         return nextCount;
       });
     }
 
     function onVisibilityChange() {
       if (document.hidden) {
-        recordTabSwitch("tab_hidden");
+        recordViolation("tab_hidden");
       }
     }
 
     function onWindowBlur() {
-      recordTabSwitch("window_blur");
+      recordViolation("window_blur");
+    }
+
+    function onFullscreenChange() {
+      if (!document.fullscreenElement) {
+        recordViolation("fullscreen_exit");
+      }
+    }
+
+    function onKeyDown(e: KeyboardEvent) {
+      const key = e.key.toLowerCase();
+      // Block common tab/window switching shortcuts where browser allows interception
+      if (
+        ((e.ctrlKey || e.metaKey) && (key === "t" || key === "n" || key === "w")) ||
+        (e.altKey && (key === "arrowleft" || key === "arrowright"))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
 
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [session.id, session.phase]);
+  }, [proctoringGatePassed, session.id, session.is_practice, session.phase]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -589,6 +638,9 @@ export function AssessmentWorkspace({
     setErrorMsg(null);
     setSubmitting(true);
     try {
+      if (typeof document !== "undefined" && document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
       let res: Response | null = null;
       let data: { error?: string; scorecard?: Scorecard | null } = {};
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -616,6 +668,7 @@ export function AssessmentWorkspace({
         // ignore
       }
       setShowExitModal(false);
+      setLockdownModalOpen(false);
       setScorecard(data.scorecard ?? null);
       setSession((prev) => ({ ...prev, phase: "submitted" }));
       if (redirectAfter) {
@@ -627,6 +680,7 @@ export function AssessmentWorkspace({
       setSubmitting(false);
     }
   }
+  submitFinalRef.current = handleSubmitFinal;
 
   // Hard Time's Up Screen (locks & closes workspace when timer hits 00:00)
   if (timeExpired && session.phase !== "submitted") {
@@ -929,30 +983,112 @@ export function AssessmentWorkspace({
         </div>
       )}
 
-      {/* Tab Switch Proctoring Warning Banner */}
-      {tabWarningVisible && (
+      {/* Blocking Anti-Tab-Switch & Fullscreen Lockdown Modal */}
+      {lockdownModalOpen && (
         <div
-          role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/15 px-4 py-2 text-xs text-red-400"
+          role="alertdialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/95 px-4 backdrop-blur-md"
         >
-          <div className="flex items-center gap-2 font-medium">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-red-500" />
-            <span>
-              <strong className="font-bold text-red-300">
-                Proctoring Warning #{tabSwitchCount}: Tab Switched.
-              </strong>{" "}
-              Leaving the assessment window has been flagged and recorded in your
-              integrity log for Evaluator review. Please stay on this tab until
-              submission.
-            </span>
+          <div className="surface-card w-full max-w-lg rounded-2xl border border-red-500/50 p-6 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-500/15 text-red-500 ring-1 ring-red-500/30">
+                <ShieldAlert className="h-6 w-6" />
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-[var(--text-primary)]">
+                  {autoTerminatedByViolation
+                    ? "Exam Closed & Auto-Submitted — Tab Switch Violation"
+                    : lockdownReason === "fullscreen_exit"
+                    ? "Fullscreen Mode Required — Violation #1"
+                    : "Tab Switching Is Not Allowed — Violation #1"}
+                </h2>
+                <p className="text-xs text-red-400">
+                  {autoTerminatedByViolation
+                    ? "Repeated tab switching detected. This assessment has been locked."
+                    : "Leaving the exam window is prohibited."}
+                </p>
+              </div>
+            </div>
+
+            <p className="mt-4 text-xs leading-relaxed text-[var(--text-secondary)]">
+              {autoTerminatedByViolation ? (
+                <>
+                  You left the assessment window a second time. Your latest
+                  editor code and proctoring logs are being{" "}
+                  <strong className="text-[var(--text-primary)]">
+                    automatically submitted and closed
+                  </strong>
+                  .
+                </>
+              ) : (
+                <>
+                  You cannot switch tabs or leave fullscreen while the exam is
+                  active. If you need to leave now, you must{" "}
+                  <strong className="text-[var(--text-primary)]">
+                    Submit &amp; Close the Exam
+                  </strong>
+                  .{" "}
+                  {!session.is_practice && (
+                    <strong className="text-red-400">
+                      One more tab switch will automatically submit and close
+                      your exam immediately.
+                    </strong>
+                  )}
+                </>
+              )}
+            </p>
+
+            <div className="mt-6 flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
+              {autoTerminatedByViolation ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => router.push("/profile")}
+                  className="btn-tactile inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-60"
+                >
+                  {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {submitting ? "Submitting & Closing Exam..." : "Go to Profile"}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      lockdownArmedAtRef.current = Date.now() + 600;
+                      try {
+                        if (
+                          typeof document !== "undefined" &&
+                          !document.fullscreenElement &&
+                          document.documentElement.requestFullscreen
+                        ) {
+                          await document.documentElement.requestFullscreen();
+                        }
+                      } catch {
+                        // ignore if fullscreen denied
+                      }
+                      setLockdownModalOpen(false);
+                    }}
+                    className="btn-tactile rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-4 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-60"
+                  >
+                    Return to Fullscreen &amp; Continue (Final Warning)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleSubmitFinal(true)}
+                    className="btn-tactile inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-60"
+                  >
+                    {submitting && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
+                    Submit &amp; Close Exam
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setTabWarningVisible(false)}
-            className="rounded-lg border border-red-500/40 bg-red-500/20 px-2.5 py-1 text-[11px] font-semibold text-red-200 hover:bg-red-500/30"
-          >
-            Acknowledge
-          </button>
         </div>
       )}
 
@@ -1818,6 +1954,10 @@ export function AssessmentWorkspace({
       <ProctoringMonitor
         sessionId={session.id}
         isSubmitted={false}
+        onGatePassed={() => {
+          lockdownArmedAtRef.current = Date.now() + 700;
+          setProctoringGatePassed(true);
+        }}
       />
     </div>
   );

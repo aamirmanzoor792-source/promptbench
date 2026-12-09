@@ -206,10 +206,12 @@ export function CandidateDashboardClient({
                 work.
               </li>
               <li>
-                <strong>Proctoring &amp; Score Release:</strong> Tab switches,
-                prompt history, and token usage are logged. After submission, an
-                Evaluator reviews your work and the Admin releases your official
-                score report via email.
+                <strong>Fullscreen &amp; No Tab Switching:</strong> The exam
+                runs in fullscreen lockdown with webcam &amp; microphone
+                recording. Switching tabs or leaving the window is prohibited —
+                you will be required to submit &amp; close the exam (and
+                repeated tab switching auto-submits and closes your test
+                immediately).
               </li>
             </ul>
           </div>

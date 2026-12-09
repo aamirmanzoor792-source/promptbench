@@ -197,6 +197,7 @@ export default async function AdminSessionReviewPage({
             />
             <EvaluatorNotesCard
               sessionId={session.id}
+              viewerRole={viewerRole}
               initialNotes={(scorecard as Scorecard).evaluator_notes}
               initialDecision={
                 (scorecard as Scorecard).evaluator_decision ?? null

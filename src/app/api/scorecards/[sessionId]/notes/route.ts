@@ -21,9 +21,12 @@ export async function PATCH(
     .eq("id", user.id)
     .single();
 
-  if (profile?.role !== "admin" && profile?.role !== "evaluator") {
+  if (profile?.role !== "evaluator") {
     return NextResponse.json(
-      { error: "Admin or Evaluator access required" },
+      {
+        error:
+          "Only Evaluators can submit Pass/Reject decisions and candidate feedback. Admins are view-only and can release reports once reviewed.",
+      },
       { status: 403 }
     );
   }

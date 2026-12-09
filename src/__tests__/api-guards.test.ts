@@ -121,6 +121,31 @@ describe("Enterprise Workflow & Security API Guards", () => {
     expect(secondRes.status).toBe(403);
   });
 
+  it("blocks Admins from submitting evaluator feedback (403 Evaluator Only)", async () => {
+    mockSupabase = {
+      auth: { getUser: async () => ({ data: { user: { id: "admin-1" } } }) },
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            single: async () => ({ data: { role: "admin" } }),
+          }),
+        }),
+      }),
+    };
+
+    const adminReq = new Request("http://localhost/api/scorecards/sess-1/notes", {
+      method: "PATCH",
+      body: JSON.stringify({
+        evaluator_decision: "passed",
+        evaluator_notes: "Admin trying to submit evaluator feedback.",
+      }),
+    });
+    const adminRes = await patchNotes(adminReq, {
+      params: Promise.resolve({ sessionId: "sess-1" }),
+    });
+    expect(adminRes.status).toBe(403);
+  });
+
   it("blocks Admin report release until Evaluator submits Pass/Reject + feedback, and omits numeric scores from candidate email", async () => {
     let scorecardState = {
       session_id: "sess-1",

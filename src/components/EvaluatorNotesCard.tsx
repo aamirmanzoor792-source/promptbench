@@ -13,11 +13,13 @@ import {
 
 export function EvaluatorNotesCard({
   sessionId,
+  viewerRole = "evaluator",
   initialNotes,
   initialDecision = null,
   initialReviewedAt = null,
 }: {
   sessionId: string;
+  viewerRole?: "admin" | "evaluator";
   initialNotes: string | null;
   initialDecision?: "passed" | "rejected" | null;
   initialReviewedAt?: string | null;
@@ -130,6 +132,35 @@ export function EvaluatorNotesCard({
             {notes}
           </p>
         </div>
+      </div>
+    );
+  }
+
+  // Admins are view-only and cannot submit Evaluator feedback
+  if (viewerRole === "admin") {
+    return (
+      <div className="surface-card rounded-2xl p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ClipboardCheck className="h-4 w-4 text-[var(--accent)]" />
+            <h2 className="text-base font-bold text-[var(--text-primary)]">
+              Evaluator Decision &amp; Candidate Feedback
+            </h2>
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+              <Lock className="h-3 w-3" />
+              Evaluator Only
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-500">
+            Pending Evaluator Review
+          </span>
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-[var(--text-muted)]">
+          Only an assigned <strong>Evaluator</strong> can submit a Pass/Reject
+          decision and candidate feedback. Once the Evaluator submits their
+          review, the feedback will appear here in view-only mode and you will
+          be able to release the official report to the candidate.
+        </p>
       </div>
     );
   }

@@ -123,7 +123,7 @@ describe("Proctoring v2, Identity, Governor, R2 & Security Hardening", () => {
       headPose: { yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
       nosePoint: { x: 0.5, y: 0.5 },
       frameBrightness: 120,
-      phoneConfidence: 0.35,
+      phoneConfidence: 0.32,
     });
     expect(flagged.some((e) => e.eventType === "MOBILE_PHONE_DETECTED")).toBe(true);
     expect(flagged.find((e) => e.eventType === "MOBILE_PHONE_DETECTED")?.severity).toBe("high");

@@ -20,6 +20,7 @@ import type { ProctoringEventType } from "@/lib/proctoring/types";
 interface ProctoringMonitorProps {
   sessionId: string;
   isSubmitted: boolean;
+  onGatePassed?: () => void;
 }
 
 const EVENT_LABELS: Record<ProctoringEventType, string> = {
@@ -40,6 +41,7 @@ const EVENT_LABELS: Record<ProctoringEventType, string> = {
 export function ProctoringMonitor({
   sessionId,
   isSubmitted,
+  onGatePassed,
 }: ProctoringMonitorProps) {
   // Request camera & microphone + DPDP 2023/2025 informed consent immediately at start
   const [gateDismissed, setGateDismissed] = useState(false);
@@ -222,8 +224,23 @@ export function ProctoringMonitor({
   const isReady = status === "active" && micActive && dpdpConsent;
   const showGateModal = !gateDismissed || status === "disconnected" || status === "permission_denied";
 
-  function handleConfirmStart() {
+  async function handleConfirmStart() {
+    try {
+      const rootEl = document.documentElement as HTMLElement & {
+        webkitRequestFullscreen?: () => Promise<void> | void;
+      };
+      if (!document.fullscreenElement) {
+        if (rootEl.requestFullscreen) {
+          await rootEl.requestFullscreen();
+        } else if (rootEl.webkitRequestFullscreen) {
+          await rootEl.webkitRequestFullscreen();
+        }
+      }
+    } catch {
+      // Continue if browser restricts fullscreen
+    }
     setGateDismissed(true);
+    onGatePassed?.();
     void fetch(`/api/sessions/${sessionId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -243,7 +260,9 @@ export function ProctoringMonitor({
                 <span>Camera & Microphone Check Required</span>
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                This assessment records your webcam and microphone and monitors for unusual movements.
+                This assessment records your webcam and microphone, runs in{" "}
+                <strong className="text-slate-200">Fullscreen Lockdown</strong>,
+                and prohibits exiting fullscreen or switching tabs.
               </p>
             </div>
 
@@ -358,7 +377,7 @@ export function ProctoringMonitor({
                   onClick={handleConfirmStart}
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  Start Assessment
+                  Enter Fullscreen &amp; Start Assessment
                 </button>
               </div>
             </div>
@@ -469,7 +488,7 @@ export function ProctoringMonitor({
                 ) : (
                   <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
                 )}
-                {modelReady
+                {modelReady || phoneDetectorReady
                   ? `Edge AI${phoneDetectorReady ? "+Phone" : ""} (${governorState.tier})`
                   : "Recording + Mic"}
               </span>

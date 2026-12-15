@@ -49,8 +49,10 @@ const MEDIAPIPE_WASM_URL =
   "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm";
 const FACE_LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
-const OBJECT_DETECTOR_MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+const OBJECT_DETECTOR_MODEL_URLS = [
+  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite",
+  "https://storage.googleapis.com/mediapipe-models/object_detector/ssd_mobilenet_v2/float16/1/ssd_mobilenet_v2.tflite",
+];
 
 const ID_REVERIFY_INTERVAL_MS = 120_000; // 120s periodic biometric check
 
@@ -89,7 +91,7 @@ export function useProctoring({
   const [governorState, setGovernorState] = useState<GovernorSnapshot>({
     tier: "standard",
     sampleIntervalMs,
-    objectDetectorStride: 4,
+    objectDetectorStride: 1,
     avgInferenceMs: 0,
     offscreenSupported: typeof OffscreenCanvas !== "undefined",
   });
@@ -128,7 +130,7 @@ export function useProctoring({
         el.srcObject = stream;
       }
       if (el.paused) {
-        void el.play().catch(() => {});
+        void el.play().catch(() => { });
       }
     },
     []
@@ -309,7 +311,7 @@ export function useProctoring({
     recorderRef.current = null;
 
     if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {});
+      void audioCtxRef.current.close().catch(() => { });
       audioCtxRef.current = null;
     }
 
@@ -384,9 +386,9 @@ export function useProctoring({
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
-            width: { ideal: 480, max: 640 },
-            height: { ideal: 360, max: 480 },
-            frameRate: { ideal: 30, max: 30 },
+            width: { ideal: 640, max: 1280 },
+            height: { ideal: 480, max: 720 },
+            frameRate: { ideal: 24, max: 30 },
             facingMode: "user",
           },
           audio: { echoCancellation: true, noiseSuppression: true },
@@ -496,63 +498,114 @@ export function useProctoring({
       // Defer MediaPipe WASM/WebGL model loading +150ms so camera preview renders instantaneously
       modelLoadTimerId = window.setTimeout(async () => {
         if (cancelled) return;
+        let vision: typeof import("@mediapipe/tasks-vision");
+        let fileset: Awaited<
+          ReturnType<typeof import("@mediapipe/tasks-vision").FilesetResolver.forVisionTasks>
+        >;
         try {
-          const vision = await import("@mediapipe/tasks-vision");
-          const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-          if (cancelled) return;
+          vision = await import("@mediapipe/tasks-vision");
+          fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+        } catch {
+          if (!cancelled) {
+            setModelReady(false);
+            setPhoneDetectorReady(false);
+          }
+          return;
+        }
+        if (cancelled) return;
 
-          const landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
-            baseOptions: {
-              modelAssetPath: FACE_LANDMARKER_MODEL_URL,
-              delegate: "GPU",
-            },
-            runningMode: "VIDEO",
-            numFaces: 2,
-            outputFacialTransformationMatrixes: true,
-          });
+        // 1. Load FaceLandmarker sequentially (MediaPipe shares self.ModuleFactory globally)
+        try {
+          let landmarker: Awaited<
+            ReturnType<typeof vision.FaceLandmarker.createFromOptions>
+          > | null = null;
+          for (const delegate of ["GPU", "CPU"] as const) {
+            try {
+              landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
+                baseOptions: {
+                  modelAssetPath: FACE_LANDMARKER_MODEL_URL,
+                  delegate,
+                },
+                runningMode: "VIDEO",
+                numFaces: 2,
+                outputFacialTransformationMatrixes: true,
+              });
+              break;
+            } catch {
+              // Fallback to CPU delegate if GPU fails
+            }
+          }
           if (cancelled) {
-            landmarker.close();
+            landmarker?.close();
             return;
           }
-          faceLandmarker = landmarker;
-          setModelReady(true);
-
-          // Load EfficientDet-Lite0 ObjectDetector lazily for mobile phone detection
-          try {
-            let objDet: Awaited<
-              ReturnType<typeof vision.ObjectDetector.createFromOptions>
-            > | null = null;
-            for (const delegate of ["CPU", "GPU"] as const) {
-              try {
-                objDet = await vision.ObjectDetector.createFromOptions(fileset, {
-                  baseOptions: {
-                    modelAssetPath: OBJECT_DETECTOR_MODEL_URL,
-                    delegate,
-                  },
-                  runningMode: "VIDEO",
-                  scoreThreshold: 0.28,
-                  maxResults: 8,
-                  categoryAllowlist: ["cell phone", "remote", "book"],
-                });
-                break;
-              } catch {
-                // fallback if delegate fails
-              }
-            }
-            if (!objDet) {
-              throw new Error("ObjectDetector failed on GPU and CPU delegates");
-            }
-            if (cancelled) {
-              objDet.close();
-              return;
-            }
-            objectDetector = objDet;
-            setPhoneDetectorReady(true);
-          } catch {
-            if (!cancelled) setPhoneDetectorReady(false);
+          if (landmarker) {
+            faceLandmarker = landmarker;
+            setModelReady(true);
+          } else {
+            setModelReady(false);
           }
         } catch {
           if (!cancelled) setModelReady(false);
+        }
+
+        if (cancelled) return;
+
+        // 2. Independently load float16 ObjectDetector with warm-up inference verification
+        try {
+          const warmupCanvas = document.createElement("canvas");
+          warmupCanvas.width = 64;
+          warmupCanvas.height = 64;
+          const warmupCtx = warmupCanvas.getContext("2d");
+          if (warmupCtx) {
+            warmupCtx.fillStyle = "#000000";
+            warmupCtx.fillRect(0, 0, 64, 64);
+          }
+
+          let objDet: Awaited<
+            ReturnType<typeof vision.ObjectDetector.createFromOptions>
+          > | null = null;
+          outer: for (const modelUrl of OBJECT_DETECTOR_MODEL_URLS) {
+            for (const delegate of ["GPU", "CPU"] as const) {
+              let candidate: Awaited<
+                ReturnType<typeof vision.ObjectDetector.createFromOptions>
+              > | null = null;
+              try {
+                candidate = await vision.ObjectDetector.createFromOptions(fileset, {
+                  baseOptions: {
+                    modelAssetPath: modelUrl,
+                    delegate,
+                  },
+                  runningMode: "IMAGE",
+                  scoreThreshold: 0.25,
+                  maxResults: 10,
+                });
+                // Verify inference actually works on this delegate before accepting it
+                candidate.detect(warmupCanvas);
+                objDet = candidate;
+                break outer;
+              } catch {
+                try {
+                  candidate?.close();
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+
+          if (cancelled) {
+            objDet?.close();
+            return;
+          }
+          if (objDet) {
+            objectDetector = objDet;
+            setPhoneDetectorReady(true);
+          } else {
+            setPhoneDetectorReady(false);
+          }
+        } catch {
+          if (!cancelled) setPhoneDetectorReady(false);
         }
       }, 150);
 
@@ -714,7 +767,7 @@ export function useProctoring({
                               }),
                             })
                           )
-                          .catch(() => {});
+                          .catch(() => { });
                       } else {
                         identitySimilarity = cosineSimilarity(
                           baselineDescriptorRef.current,
@@ -731,6 +784,8 @@ export function useProctoring({
               }
             }
 
+            const faceInferDuration = performance.now() - tInferStart;
+
             if (brightness < 18 || faceCount === 0) {
               hadMissingOrBlocked = true;
             } else if (hadMissingOrBlocked && faceCount >= 1) {
@@ -738,37 +793,42 @@ export function useProctoring({
               needRecoveryIdCheckRef.current = true;
             }
 
-            // Low-frequency EfficientDet-Lite0 mobile phone scan (every N ticks per governor)
+            // Float16 EfficientDet/SSD-MobileNet mobile phone scan (every N ticks per governor)
             const govSnapshot = governorRef.current.getSnapshot();
             if (
               objectDetector &&
               (tickCounter === 1 || tickCounter % govSnapshot.objectDetectorStride === 0)
             ) {
               try {
-                const objRes = objectDetector.detectForVideo(video, performance.now());
+                const objRes = objectDetector.detect(video);
                 const detections = objRes?.detections ?? [];
                 let maxPhone = 0;
                 for (const det of detections) {
                   for (const cat of det.categories ?? []) {
-                    if (typeof cat.score !== "number") continue;
-                    const isCellPhone = cat.categoryName === "cell phone";
-                    // COCO EfficientDet frequently labels dark held smartphones as "remote"
-                    const isLikelyPhoneRemote =
-                      cat.categoryName === "remote" && cat.score >= 0.42;
-                    if ((isCellPhone || isLikelyPhoneRemote) && cat.score > maxPhone) {
-                      maxPhone = cat.score;
+                    const label = (cat.categoryName || cat.displayName || "")
+                      .trim()
+                      .toLowerCase();
+                    const score = typeof cat.score === "number" ? cat.score : 0;
+                    if (
+                      (label === "cell phone" || label.includes("phone")) &&
+                      score > maxPhone
+                    ) {
+                      maxPhone = score;
+                    } else if (label === "remote" && score >= 0.4 && score > maxPhone) {
+                      // COCO detectors frequently classify dark/back-facing smartphones held to webcams as "remote"
+                      maxPhone = score;
                     }
                   }
                 }
                 lastPhoneConfidence = maxPhone;
-              } catch (err) {
-                console.warn("[proctoring] ObjectDetector frame check failed:", err);
+              } catch {
                 lastPhoneConfidence = 0;
               }
+            } else {
+              lastPhoneConfidence = 0;
             }
 
-            const inferDuration = performance.now() - tInferStart;
-            const updatedGov = governorRef.current.recordInference(inferDuration);
+            const updatedGov = governorRef.current.recordInference(faceInferDuration);
             nextInterval = updatedGov.sampleIntervalMs;
             if (tickCounter % 5 === 0) {
               setGovernorState(updatedGov);

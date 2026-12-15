@@ -138,9 +138,39 @@ export function AssessmentWorkspace({
     "center"
   );
   const [showExitModal, setShowExitModal] = useState(false);
+  const [showSubmitModal, setShowSubmitModal] = useState(false);
+  const [proctoringGatePassed, setProctoringGatePassed] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [tabSwitchCount, setTabSwitchCount] = useState(0);
-  const [tabWarningVisible, setTabWarningVisible] = useState(false);
+  const [lockdownModalOpen, setLockdownModalOpen] = useState(false);
+  const [lockdownReason, setLockdownReason] = useState<
+    "fullscreen_exit" | "tab_switch"
+  >("fullscreen_exit");
   const lastTabSwitchRef = useRef<number>(0);
+  const lockdownArmedAtRef = useRef<number>(0);
+  const submittingFlowRef = useRef<boolean>(false);
+  const showSubmitModalRef = useRef<boolean>(false);
+  const showExitModalRef = useRef<boolean>(false);
+  showSubmitModalRef.current = showSubmitModal;
+  showExitModalRef.current = showExitModal;
+
+  async function enterFullscreenSafely() {
+    lockdownArmedAtRef.current = Date.now() + 900;
+    try {
+      const rootEl = document.documentElement as HTMLElement & {
+        webkitRequestFullscreen?: () => Promise<void> | void;
+      };
+      if (typeof document !== "undefined" && !document.fullscreenElement) {
+        if (rootEl.requestFullscreen) {
+          await rootEl.requestFullscreen();
+        } else if (rootEl.webkitRequestFullscreen) {
+          await rootEl.webkitRequestFullscreen();
+        }
+      }
+    } catch {
+      // Ignore if browser blocks fullscreen API
+    }
+  }
 
   // Internal editor-only clipboard tracking (allows copy/paste inside Monaco, blocks external paste)
   const editorInstanceRef = useRef<{
@@ -229,7 +259,14 @@ export function AssessmentWorkspace({
     const expiresAtMs = new Date(session.expires_at).getTime();
 
     const triggerAutoSubmit = () => {
+      submittingFlowRef.current = true;
+      setLockdownModalOpen(false);
+      showSubmitModalRef.current = false;
+      setShowSubmitModal(false);
       setTimeExpired(true);
+      if (typeof document !== "undefined" && document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
       if (!autoSubmittedRef.current) {
         autoSubmittedRef.current = true;
         fetch(`/api/sessions/${session.id}/evaluate`, {
@@ -323,18 +360,44 @@ export function AssessmentWorkspace({
     };
   }, [session.phase, session.is_practice]);
 
-  // Integrity listener: log tab_switched events and flag a live warning when candidate moves away
+  // Track browser fullscreen state
   useEffect(() => {
-    if (session.phase === "submitted") return;
+    const syncFullscreen = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    syncFullscreen();
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    document.addEventListener("webkitfullscreenchange", syncFullscreen);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+      document.removeEventListener("webkitfullscreenchange", syncFullscreen);
+    };
+  }, []);
 
-    function recordTabSwitch(reason: "tab_hidden" | "window_blur") {
+  // Strict Fullscreen-Exit & Tab-Switch Lockdown (only on fullscreen cancel or real tab hide; never on window blur or Submit)
+  useEffect(() => {
+    if (session.phase === "submitted" || !proctoringGatePassed) return;
+
+    function recordViolation(reason: "fullscreen_exit" | "tab_hidden") {
+      if (
+        autoSubmittedRef.current ||
+        submittingFlowRef.current ||
+        showSubmitModalRef.current ||
+        showExitModalRef.current
+      ) {
+        return;
+      }
       const now = Date.now();
-      if (now - lastTabSwitchRef.current < 1500) return;
+      if (now < lockdownArmedAtRef.current) return;
+      if (now - lastTabSwitchRef.current < 1200) return;
       lastTabSwitchRef.current = now;
 
       setTabSwitchCount((prev) => {
         const nextCount = prev + 1;
-        setTabWarningVisible(true);
+        setLockdownReason(
+          reason === "fullscreen_exit" ? "fullscreen_exit" : "tab_switch"
+        );
+        setLockdownModalOpen(true);
         fetch(`/api/sessions/${session.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -353,58 +416,40 @@ export function AssessmentWorkspace({
       });
     }
 
-    let blurTimerId: number | null = null;
-    let lastInternalPointerDownAt = 0;
-
-    function onInternalPointerDown() {
-      lastInternalPointerDownAt = Date.now();
-      if (blurTimerId !== null) {
-        window.clearTimeout(blurTimerId);
-        blurTimerId = null;
-      }
-    }
-
     function onVisibilityChange() {
       if (document.hidden) {
-        if (blurTimerId !== null) {
-          window.clearTimeout(blurTimerId);
-          blurTimerId = null;
-        }
-        recordTabSwitch("tab_hidden");
+        recordViolation("tab_hidden");
       }
     }
 
-    function onWindowBlur() {
-      // Ignore transient blurs caused by clicking in-page UI (e.g. camera window controls)
-      if (Date.now() - lastInternalPointerDownAt < 350) return;
-      if (blurTimerId !== null) window.clearTimeout(blurTimerId);
-      blurTimerId = window.setTimeout(() => {
-        blurTimerId = null;
-        if (!document.hasFocus()) {
-          recordTabSwitch("window_blur");
-        }
-      }, 250);
-    }
-
-    function onWindowFocus() {
-      if (blurTimerId !== null) {
-        window.clearTimeout(blurTimerId);
-        blurTimerId = null;
+    function onFullscreenChange() {
+      if (!document.fullscreenElement) {
+        recordViolation("fullscreen_exit");
       }
     }
 
-    document.addEventListener("pointerdown", onInternalPointerDown, true);
+    function onKeyDown(e: KeyboardEvent) {
+      const key = e.key.toLowerCase();
+      if (
+        ((e.ctrlKey || e.metaKey) && (key === "t" || key === "n" || key === "w")) ||
+        (e.altKey && (key === "arrowleft" || key === "arrowright"))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }
+
     document.addEventListener("visibilitychange", onVisibilityChange);
-    window.addEventListener("blur", onWindowBlur);
-    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      if (blurTimerId !== null) window.clearTimeout(blurTimerId);
-      document.removeEventListener("pointerdown", onInternalPointerDown, true);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      window.removeEventListener("blur", onWindowBlur);
-      window.removeEventListener("focus", onWindowFocus);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [session.id, session.phase]);
+  }, [proctoringGatePassed, session.id, session.phase]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -643,6 +688,8 @@ export function AssessmentWorkspace({
   }
 
   async function handleSubmitFinal(redirectAfter = false) {
+    submittingFlowRef.current = true;
+    setLockdownModalOpen(false);
     setErrorMsg(null);
     setSubmitting(true);
     try {
@@ -678,6 +725,7 @@ export function AssessmentWorkspace({
       }
 
       if (!res || !res.ok) {
+        submittingFlowRef.current = false;
         setErrorMsg(data.error || "Submission failed. Please try again.");
         setSubmitting(false);
         return;
@@ -687,13 +735,21 @@ export function AssessmentWorkspace({
       } catch {
         // ignore
       }
+      if (typeof document !== "undefined" && document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      showSubmitModalRef.current = false;
+      setShowSubmitModal(false);
+      showExitModalRef.current = false;
       setShowExitModal(false);
+      setLockdownModalOpen(false);
       setScorecard(data.scorecard ?? null);
       setSession((prev) => ({ ...prev, phase: "submitted" }));
       if (redirectAfter) {
         router.push("/profile");
       }
     } catch {
+      submittingFlowRef.current = false;
       setErrorMsg("Network error submitting assessment.");
     } finally {
       setSubmitting(false);
@@ -1001,30 +1057,133 @@ export function AssessmentWorkspace({
         </div>
       )}
 
-      {/* Tab Switch Proctoring Warning Banner */}
-      {tabWarningVisible && (
+      {/* Dedicated Submit Confirmation Modal (never triggers tab-switch warning) */}
+      {showSubmitModal && (
         <div
-          role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/15 px-4 py-2 text-xs text-red-400"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm"
         >
-          <div className="flex items-center gap-2 font-medium">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-red-500" />
-            <span>
-              <strong className="font-bold text-red-300">
-                Proctoring Warning #{tabSwitchCount}: Tab Switched.
-              </strong>{" "}
-              Leaving the assessment window has been flagged and recorded in your
-              integrity log for Evaluator review. Please stay on this tab until
-              submission.
-            </span>
+          <div className="surface-card w-full max-w-md rounded-2xl border border-[var(--accent-border)] p-6 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                <Send className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-[var(--text-primary)]">
+                  Submit Final Assessment?
+                </h2>
+                <p className="text-xs text-[var(--text-muted)]">
+                  {session.phase === "debugging"
+                    ? "Phase 2: Debug Injected Bug"
+                    : "Phase 1: Build & Pass Tests"}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+              <strong className="text-[var(--text-primary)]">Latest Test Status:</strong>{" "}
+              {latestResults.length > 0
+                ? `${passedCount} / ${latestResults.length} latest test cases passing`
+                : "No test execution run recorded yet"}
+            </div>
+
+            <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+              Once submitted, your code and prompt history will be locked and sent
+              for evaluation. You will not be able to reopen this session.
+            </p>
+
+            <div className="mt-6 flex flex-wrap justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={async () => {
+                  showSubmitModalRef.current = false;
+                  setShowSubmitModal(false);
+                  if (proctoringGatePassed && !document.fullscreenElement) {
+                    await enterFullscreenSafely();
+                  }
+                }}
+                className="btn-tactile rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => handleSubmitFinal(false)}
+                className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-bold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-60"
+              >
+                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {submitting ? "Submitting..." : "Confirm & Submit"}
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setTabWarningVisible(false)}
-            className="rounded-lg border border-red-500/40 bg-red-500/20 px-2.5 py-1 text-[11px] font-semibold text-red-200 hover:bg-red-500/30"
-          >
-            Acknowledge
-          </button>
+        </div>
+      )}
+
+      {/* Blocking Fullscreen-Exit & Tab-Switch Warning Modal */}
+      {lockdownModalOpen && !showSubmitModal && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 px-4 backdrop-blur-md"
+        >
+          <div className="surface-card w-full max-w-lg rounded-2xl border border-red-500/50 p-6 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-500/15 text-red-500 ring-1 ring-red-500/30">
+                <ShieldAlert className="h-6 w-6" />
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-[var(--text-primary)]">
+                  {lockdownReason === "fullscreen_exit"
+                    ? `Fullscreen Mode Required — Warning #${tabSwitchCount}`
+                    : `Tab Switching Is Not Allowed — Warning #${tabSwitchCount}`}
+                </h2>
+                <p className="text-xs text-red-400">
+                  Canceling fullscreen or leaving the exam tab is prohibited.
+                </p>
+              </div>
+            </div>
+
+            <p className="mt-4 text-xs leading-relaxed text-[var(--text-secondary)]">
+              Leaving fullscreen mode or switching tabs has been logged for
+              Evaluator review. To continue working on your assessment, please
+              return to fullscreen mode — or if you want to end the exam now,
+              you can{" "}
+              <strong className="text-[var(--text-primary)]">
+                Submit &amp; Close Exam
+              </strong>
+              .
+            </p>
+
+            <div className="mt-6 flex flex-col-reverse gap-2.5 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={async () => {
+                  await enterFullscreenSafely();
+                  setLockdownModalOpen(false);
+                }}
+                className="btn-tactile rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-4 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-60"
+              >
+                Return to Fullscreen &amp; Continue
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  submittingFlowRef.current = true;
+                  setLockdownModalOpen(false);
+                  void handleSubmitFinal(true);
+                }}
+                className="btn-tactile inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-60"
+              >
+                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Submit &amp; Close Exam
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1141,8 +1300,25 @@ export function AssessmentWorkspace({
             </button>
           )}
 
+          {proctoringGatePassed && !isFullscreen && (
+            <button
+              type="button"
+              onClick={() => void enterFullscreenSafely()}
+              className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-semibold text-amber-400 hover:bg-amber-500/20"
+              title="Enter Fullscreen Mode"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Fullscreen</span>
+            </button>
+          )}
+
           <button
-            onClick={() => handleSubmitFinal(false)}
+            type="button"
+            onClick={() => {
+              setLockdownModalOpen(false);
+              showSubmitModalRef.current = true;
+              setShowSubmitModal(true);
+            }}
             disabled={submitting}
             className="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-60"
           >
@@ -1890,6 +2066,10 @@ export function AssessmentWorkspace({
       <ProctoringMonitor
         sessionId={session.id}
         isSubmitted={false}
+        onGatePassed={() => {
+          lockdownArmedAtRef.current = Date.now() + 900;
+          setProctoringGatePassed(true);
+        }}
       />
     </div>
   );

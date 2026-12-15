@@ -8,6 +8,8 @@ const proctoringEventSchema = z.object({
     "MULTIPLE_FACES",
     "LOOKING_AWAY",
     "RAPID_MOVEMENT",
+    "MOBILE_PHONE_DETECTED",
+    "IDENTITY_MISMATCH",
     "CAMERA_BLOCKED",
     "CAMERA_DISCONNECTED",
     "CAMERA_PERMISSION_DENIED",
@@ -105,6 +107,23 @@ export async function POST(
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  // Publish MEDIUM/HIGH alerts to Upstash Redis Pub/Sub channel when configured
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (redisUrl && redisToken) {
+    const highMed = rows.filter((r) => r.severity !== "low");
+    if (highMed.length > 0) {
+      void fetch(`${redisUrl.replace(/\/$/, "")}/publish/proctoring_alerts`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${redisToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ sessionId: id, events: highMed }),
+      }).catch(() => {});
+    }
   }
 
   return NextResponse.json({ logged: data?.length ?? 0, events: data ?? [] }, { status: 201 });

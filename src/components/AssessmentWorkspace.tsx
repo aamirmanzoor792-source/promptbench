@@ -38,6 +38,10 @@ import {
 } from "@/lib/engines/token-optimizer";
 import type { AIProviderId } from "@/lib/engines/ai-provider";
 import { formatDuration } from "@/lib/utils";
+import {
+  enqueueOfflineOutbox,
+  flushOfflineOutbox,
+} from "@/lib/offline-outbox";
 import type {
   CandidateSession,
   Challenge,
@@ -257,22 +261,40 @@ export function AssessmentWorkspace({
     return () => clearInterval(interval);
   }, [session.phase, session.expires_at, session.id]);
 
-  // Debounced autosave with automatic retry on transient failure
+  // Debounced autosave with IndexedDB offline outbox fallback & online auto-flush
+  useEffect(() => {
+    const onOnline = () => {
+      void flushOfflineOutbox().then(({ remaining }) => {
+        if (remaining === 0) setSaveStatus("saved");
+      });
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
+
   useEffect(() => {
     if (session.phase === "submitted") return;
     if (code === session.current_code) return;
     setSaveStatus("saving");
     const timer = setTimeout(async () => {
+      const endpoint = `/api/sessions/${session.id}`;
+      const payload = JSON.stringify({ current_code: code });
       try {
-        const res = await fetch(`/api/sessions/${session.id}`, {
+        const res = await fetch(endpoint, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ current_code: code }),
+          body: payload,
         });
         if (!res.ok) throw new Error("Autosave failed");
         setSession((prev) => ({ ...prev, current_code: code }));
         setSaveStatus("saved");
       } catch {
+        await enqueueOfflineOutbox({
+          url: endpoint,
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+        });
         setSaveStatus("retrying");
       }
     }, 1500);
@@ -591,17 +613,32 @@ export function AssessmentWorkspace({
     try {
       let res: Response | null = null;
       let data: { error?: string; scorecard?: Scorecard | null } = {};
+      const idempKey = `eval-${session.id}-${Date.now()}`;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           res = await fetch(`/api/sessions/${session.id}/evaluate`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "X-Idempotency-Key": idempKey,
+            },
             body: JSON.stringify({ code: codeRef.current }),
           });
           data = await res.json().catch(() => ({}));
           if (res.ok) break;
         } catch {
-          if (attempt === 1) throw new Error("Network error");
+          if (attempt === 1) {
+            await enqueueOfflineOutbox({
+              url: `/api/sessions/${session.id}/evaluate`,
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Idempotency-Key": idempKey,
+              },
+              body: JSON.stringify({ code: codeRef.current }),
+            });
+            throw new Error("Network error — queued in offline outbox");
+          }
         }
       }
 

@@ -44,6 +44,7 @@ import {
   type EmailNotificationRow,
 } from "./ApplicantsInvitesPanel";
 import { ReleaseScoreButton } from "./ReleaseScoreButton";
+import { ProctoringWarRoom } from "./ProctoringWarRoom";
 
 interface AdminSessionRow {
   id: string;
@@ -1887,6 +1888,9 @@ export function AdminConsoleClient({
               </div>
             )}
           </div>
+
+          {/* Real-Time 600-User Proctoring War-Room (SSE Risk Triage) */}
+          <ProctoringWarRoom />
         </div>
       )}
     </div>

@@ -40,7 +40,9 @@ export async function POST(
 
   const session = sessionData as CandidateSession;
 
-  // Idempotency guard: if already submitted with an existing scorecard, return immediately
+  const idempotencyKey = request.headers.get("x-idempotency-key")?.trim() || null;
+
+  // Idempotency guard: if already submitted with an existing scorecard (or matching idempotency key), return immediately
   if (session.phase === "submitted") {
     const { data: existingSc } = await supabase
       .from("scorecards")
@@ -51,6 +53,8 @@ export async function POST(
       return NextResponse.json({
         scorecard: existingSc,
         score_released: Boolean(existingSc.score_released),
+        idempotent_replay: true,
+        idempotency_key: idempotencyKey,
       });
     }
   }

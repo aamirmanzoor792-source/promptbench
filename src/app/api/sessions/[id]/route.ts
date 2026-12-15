@@ -100,11 +100,27 @@ export async function PATCH(
     current_code?: string;
     revision_source?: "ai_apply" | "manual_edit";
     revision_note?: string;
+    dpdp_consent_at?: string;
+    face_embedding_enc?: string;
     integrity_event?: {
       event_type: string;
       metadata?: Record<string, unknown>;
     };
   };
+
+  if (body.dpdp_consent_at || body.face_embedding_enc) {
+    const patchPayload: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (body.dpdp_consent_at) patchPayload.dpdp_consent_at = body.dpdp_consent_at;
+    if (body.face_embedding_enc) patchPayload.face_embedding_enc = body.face_embedding_enc;
+    // Best-effort update (non-blocking if migration 0003 hasn't been applied on remote DB yet)
+    await supabase
+      .from("candidate_sessions")
+      .update(patchPayload)
+      .eq("id", id)
+      .then(() => {}, () => {});
+  }
 
   if (typeof body.current_code === "string") {
     const { error } = await supabase

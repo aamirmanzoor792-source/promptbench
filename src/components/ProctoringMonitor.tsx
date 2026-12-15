@@ -27,6 +27,8 @@ const EVENT_LABELS: Record<ProctoringEventType, string> = {
   MULTIPLE_FACES: "Multiple faces detected",
   LOOKING_AWAY: "Sustained gaze away",
   RAPID_MOVEMENT: "Rapid movement",
+  MOBILE_PHONE_DETECTED: "Mobile phone detected",
+  IDENTITY_MISMATCH: "Identity verification mismatch",
   CAMERA_BLOCKED: "Camera obstructed",
   CAMERA_DISCONNECTED: "Camera disconnected",
   CAMERA_PERMISSION_DENIED: "Camera/mic denied",
@@ -39,8 +41,9 @@ export function ProctoringMonitor({
   sessionId,
   isSubmitted,
 }: ProctoringMonitorProps) {
-  // Request camera & microphone immediately at the start of the assessment
+  // Request camera & microphone + DPDP 2023/2025 informed consent immediately at start
   const [gateDismissed, setGateDismissed] = useState(false);
+  const [dpdpConsent, setDpdpConsent] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [panelWidth, setPanelWidth] = useState<number>(256);
   const [panelPos, setPanelPos] = useState<{ x: number; y: number } | null>(
@@ -179,6 +182,12 @@ export function ProctoringMonitor({
     status,
     isRecording,
     modelReady,
+    phoneDetectorReady,
+    poseCalibrated,
+    poseBaseline,
+    livenessVerified,
+    identityEnrolled,
+    governorState,
     micActive,
     audioLevel,
     recentFlags,
@@ -192,8 +201,17 @@ export function ProctoringMonitor({
 
   if (isSubmitted) return null;
 
-  const isReady = status === "active" && micActive;
+  const isReady = status === "active" && micActive && dpdpConsent;
   const showGateModal = !gateDismissed || status === "disconnected" || status === "permission_denied";
+
+  function handleConfirmStart() {
+    setGateDismissed(true);
+    void fetch(`/api/sessions/${sessionId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dpdp_consent_at: new Date().toISOString() }),
+    }).catch(() => {});
+  }
 
   return (
     <>
@@ -268,8 +286,45 @@ export function ProctoringMonitor({
                 </div>
               )}
 
+              {/* Edge AI Calibration & Liveness Status */}
+              <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-center">
+                  <span className={poseCalibrated ? "font-semibold text-emerald-400" : "text-slate-400"}>
+                    {poseCalibrated && poseBaseline
+                      ? `Pose Calibrated (${poseBaseline.yawDeg}°)`
+                      : "Calibrating 3D Pose..."}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-center">
+                  <span className={identityEnrolled ? "font-semibold text-emerald-400" : "text-slate-400"}>
+                    {identityEnrolled ? "128-D ID Locked" : "Enrolling ID..."}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-center">
+                  <span className={livenessVerified ? "font-semibold text-emerald-400" : "text-amber-300"}>
+                    {livenessVerified ? "Liveness Verified" : "Blink Naturally"}
+                  </span>
+                </div>
+              </div>
+
+              {/* DPDP Act 2023 / Rules 2025 Itemized Consent Gate */}
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-[11px] leading-snug text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={dpdpConsent}
+                  onChange={(e) => setDpdpConsent(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 accent-indigo-500"
+                />
+                <span>
+                  <strong className="text-slate-100">Privacy Notice (DPDP Act 2023):</strong>{" "}
+                  I consent to browser-edge proctoring (head pose, encrypted biometric digest,
+                  event-only snapshots &amp; mic level) strictly for exam integrity. No AI model
+                  training; media auto-purges per retention policy.
+                </span>
+              </label>
+
               <div className="flex items-center justify-end gap-2 pt-1">
-                {!isReady && (
+                {!(status === "active" && micActive) && (
                   <button
                     type="button"
                     onClick={retry}
@@ -282,7 +337,7 @@ export function ProctoringMonitor({
                 <button
                   type="button"
                   disabled={!isReady}
-                  onClick={() => setGateDismissed(true)}
+                  onClick={handleConfirmStart}
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Start Assessment
@@ -375,7 +430,9 @@ export function ProctoringMonitor({
                 ) : (
                   <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
                 )}
-                {modelReady ? "AI Vision + Mic" : "Recording + Mic"}
+                {modelReady
+                  ? `Edge AI${phoneDetectorReady ? "+Phone" : ""} (${governorState.tier})`
+                  : "Recording + Mic"}
               </span>
               <span className="flex items-center gap-1.5">
                 <Mic className={`h-3 w-3 ${micActive ? "text-emerald-400" : "text-rose-400"}`} />

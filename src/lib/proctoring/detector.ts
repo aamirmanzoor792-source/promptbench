@@ -8,16 +8,15 @@ import {
 } from "./types";
 
 /**
- * Extracts approximate yaw, pitch, and roll (in degrees) from a 4x4 column-major
- * facial transformation matrix returned by MediaPipe FaceLandmarker.
+ * Extracts approximate yaw, pitch, and roll (in degrees) from a 4x4
+ * facial transformation matrix returned by MediaPipe FaceLandmarker (solvePnP).
  */
-export function extractHeadPoseFromMatrix(matrix: Float32Array | number[]): HeadPoseAngles | null {
+export function extractHeadPoseFromMatrix(
+  matrix: Float32Array | number[]
+): HeadPoseAngles | null {
   if (matrix.length < 16) return null;
 
-  // MediaPipe returns a 4x4 row-major matrix in JS (`Matrix.data`).
   const r00 = matrix[0];
-  const r01 = matrix[1];
-  const r02 = matrix[2];
   const r10 = matrix[4];
   const r11 = matrix[5];
   const r12 = matrix[6];
@@ -51,24 +50,75 @@ export function extractHeadPoseFromMatrix(matrix: Float32Array | number[]): Head
 }
 
 /**
- * Stateful, debounced movement anomaly detector.
- * Tracks sustained anomalies over time and enforces per-event cooldowns to avoid spam.
+ * Computes a neutral head-pose baseline from calibration frames to compensate
+ * for top-mounted vs. bottom-bezel webcams and varied seating angles.
+ */
+export function computeNeutralPoseBaseline(
+  samples: HeadPoseAngles[]
+): HeadPoseAngles | null {
+  if (samples.length === 0) return null;
+  const sum = samples.reduce(
+    (acc, s) => ({
+      yawDeg: acc.yawDeg + s.yawDeg,
+      pitchDeg: acc.pitchDeg + s.pitchDeg,
+      rollDeg: acc.rollDeg + s.rollDeg,
+    }),
+    { yawDeg: 0, pitchDeg: 0, rollDeg: 0 }
+  );
+  return {
+    yawDeg: Number((sum.yawDeg / samples.length).toFixed(1)),
+    pitchDeg: Number((sum.pitchDeg / samples.length).toFixed(1)),
+    rollDeg: Number((sum.rollDeg / samples.length).toFixed(1)),
+  };
+}
+
+/**
+ * Normalizes live head pose relative to the candidate's calibrated neutral baseline.
+ */
+export function applyPoseCalibration(
+  pose: HeadPoseAngles,
+  baseline: HeadPoseAngles | null
+): HeadPoseAngles {
+  if (!baseline) return pose;
+  return {
+    yawDeg: Number((pose.yawDeg - baseline.yawDeg).toFixed(1)),
+    pitchDeg: Number((pose.pitchDeg - baseline.pitchDeg).toFixed(1)),
+    rollDeg: Number((pose.rollDeg - baseline.rollDeg).toFixed(1)),
+  };
+}
+
+/**
+ * Stateful, debounced movement & object anomaly detector.
+ * Tracks sustained anomalies over time and enforces per-event cooldowns to avoid false positives.
  */
 export class MovementAnomalyDetector {
-  private readonly config: DetectorConfig;
+  private config: DetectorConfig;
   private readonly startedAtMs: number;
   private conditionStart = new Map<ProctoringEventType, number>();
   private lastEmitted = new Map<ProctoringEventType, number>();
   private lastNosePoint: { x: number; y: number } | null = null;
+  private consecutiveIdentityMismatches = 0;
 
   constructor(startedAtMs: number, config: Partial<DetectorConfig> = {}) {
     this.startedAtMs = startedAtMs;
     this.config = { ...DEFAULT_DETECTOR_CONFIG, ...config };
   }
 
+  public setPoseBaseline(baseline: HeadPoseAngles | null) {
+    this.config = { ...this.config, poseBaseline: baseline };
+  }
+
   public evaluate(input: FrameAnalysisInput): ProctoringFlagEvent[] {
     const events: ProctoringFlagEvent[] = [];
-    const { timestampMs, faceCount, headPose, nosePoint, frameBrightness } = input;
+    const {
+      timestampMs,
+      faceCount,
+      headPose,
+      nosePoint,
+      frameBrightness,
+      phoneConfidence = 0,
+      identitySimilarity,
+    } = input;
     const offsetMs = Math.max(0, Math.round(timestampMs - this.startedAtMs));
 
     // 1. Camera blocked / covered
@@ -101,7 +151,10 @@ export class MovementAnomalyDetector {
           severity: "high",
           confidence: 0.9,
           sessionOffsetMs: offsetMs,
-          metadata: { durationMs: timestampMs - (this.conditionStart.get("FACE_MISSING") ?? timestampMs) },
+          metadata: {
+            durationMs:
+              timestampMs - (this.conditionStart.get("FACE_MISSING") ?? timestampMs),
+          },
         })
     );
 
@@ -122,17 +175,45 @@ export class MovementAnomalyDetector {
         })
     );
 
-    // 4. Looking away (sustained head yaw/pitch beyond threshold)
-    const isLookingAway =
+    // 4. Mobile phone detected via EfficientDet-Lite0 / ObjectDetector
+    const hasPhone = phoneConfidence >= this.config.minPhoneConfidence;
+    this.checkSustained(
+      "MOBILE_PHONE_DETECTED",
+      hasPhone,
+      this.config.mobilePhoneDurationMs,
+      timestampMs,
+      () =>
+        events.push({
+          eventType: "MOBILE_PHONE_DETECTED",
+          severity: "high",
+          confidence: Number(phoneConfidence.toFixed(2)),
+          sessionOffsetMs: offsetMs,
+          metadata: { label: "cell phone", score: Number(phoneConfidence.toFixed(2)) },
+        })
+    );
+
+    // 5. Looking away (calibrated 3D pose with asymmetric downward typing tolerance)
+    const calibratedPose = headPose
+      ? applyPoseCalibration(headPose, this.config.poseBaseline)
+      : null;
+
+    const isYawOrUpAway =
       faceCount === 1 &&
-      headPose !== null &&
-      (Math.abs(headPose.yawDeg) > this.config.maxYawDeg ||
-        Math.abs(headPose.pitchDeg) > this.config.maxPitchDeg);
+      calibratedPose !== null &&
+      (Math.abs(calibratedPose.yawDeg) > this.config.maxYawDeg ||
+        calibratedPose.pitchDeg > this.config.maxPitchUpDeg);
+
+    const isLookingDownSustained =
+      faceCount === 1 &&
+      calibratedPose !== null &&
+      calibratedPose.pitchDeg < -this.config.maxPitchDownDeg;
 
     this.checkSustained(
       "LOOKING_AWAY",
-      isLookingAway,
-      this.config.lookingAwayDurationMs,
+      isYawOrUpAway || isLookingDownSustained,
+      isYawOrUpAway
+        ? this.config.lookingAwayDurationMs
+        : this.config.lookingDownDurationMs,
       timestampMs,
       () =>
         events.push({
@@ -141,25 +222,57 @@ export class MovementAnomalyDetector {
           confidence: 0.85,
           sessionOffsetMs: offsetMs,
           metadata: {
-            yawDeg: headPose?.yawDeg ?? 0,
-            pitchDeg: headPose?.pitchDeg ?? 0,
-            rollDeg: headPose?.rollDeg ?? 0,
+            yawDeg: calibratedPose?.yawDeg ?? 0,
+            pitchDeg: calibratedPose?.pitchDeg ?? 0,
+            rollDeg: calibratedPose?.rollDeg ?? 0,
+            calibrated: Boolean(this.config.poseBaseline),
           },
         })
     );
 
-    // 5. Sudden rapid movement (large nose-tip jump between consecutive samples)
+    // 6. Periodic / post-recovery biometric identity mismatch (requires 2 consecutive low matches)
+    if (typeof identitySimilarity === "number") {
+      if (identitySimilarity < this.config.minIdentitySimilarity) {
+        this.consecutiveIdentityMismatches += 1;
+        if (
+          this.consecutiveIdentityMismatches >= 2 &&
+          this.canEmit("IDENTITY_MISMATCH", timestampMs)
+        ) {
+          this.lastEmitted.set("IDENTITY_MISMATCH", timestampMs);
+          events.push({
+            eventType: "IDENTITY_MISMATCH",
+            severity: "high",
+            confidence: Number((1 - identitySimilarity).toFixed(2)),
+            sessionOffsetMs: offsetMs,
+            metadata: {
+              cosineSimilarity: Number(identitySimilarity.toFixed(3)),
+              threshold: this.config.minIdentitySimilarity,
+            },
+          });
+        }
+      } else {
+        this.consecutiveIdentityMismatches = 0;
+      }
+    }
+
+    // 7. Sudden rapid movement (large nose-tip jump between consecutive samples)
     if (faceCount === 1 && nosePoint && this.lastNosePoint) {
       const dx = nosePoint.x - this.lastNosePoint.x;
       const dy = nosePoint.y - this.lastNosePoint.y;
       const dist = Math.hypot(dx, dy);
 
-      if (dist >= this.config.rapidMovementDelta && this.canEmit("RAPID_MOVEMENT", timestampMs)) {
+      if (
+        dist >= this.config.rapidMovementDelta &&
+        this.canEmit("RAPID_MOVEMENT", timestampMs)
+      ) {
         this.lastEmitted.set("RAPID_MOVEMENT", timestampMs);
         events.push({
           eventType: "RAPID_MOVEMENT",
           severity: "low",
-          confidence: Math.min(0.99, Number((dist / this.config.rapidMovementDelta) * 0.75)),
+          confidence: Math.min(
+            0.99,
+            Number((dist / this.config.rapidMovementDelta) * 0.75)
+          ),
           sessionOffsetMs: offsetMs,
           metadata: { displacement: Number(dist.toFixed(3)) },
         });

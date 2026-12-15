@@ -1,0 +1,823 @@
+Vibe Coding Assessment Platform 
+
+Technical Architecture, AI Proctoring, Scalability, Security & Cost Evaluation 
+
+Objective 
+
+The team is expected to present the proposed technical solution for conducting a 1-hour vibe coding assessment for 600 concurrent students, including AI-based proctoring, secure code execution, monitoring, reporting, and infrastructure costs. 
+
+The presentation should clearly explain: 
+
+What technology is being used 
+
+Why it was selected 
+
+How it is implemented 
+
+How it performs with 600 concurrent students 
+
+What alternatives were evaluated 
+
+What the complete implementation and operational costs are 
+
+ 
+
+Section 1: AI Proctoring & Detection Accuracy 
+
+1. AI Model Selection 
+
+Question: Which AI models are being used for face detection, head movement detection (Left, Right, Up, Down), and mobile phone detection? Why were these models selected? 
+
+Expected Keywords: 
+
+MediaPipe Face Landmarker 
+
+ObjectDetector 
+
+YOLOv8n / EfficientDet-Lite 
+
+BlazeFace 
+
+Lightweight edge models 
+
+Model size and inference latency 
+
+Browser compatibility 
+
+What NOT to Say: 
+
+GPT-4o or Gemini processes every frame 
+
+AWS Rekognition or Cloud Vision processes images every 3 seconds 
+
+YOLOv8x running on low-end CPUs 
+
+Heavy server-side LLM for continuous monitoring 
+
+2. Head Movement Detection Accuracy 
+
+Question: How does the system accurately identify left, right, up, and down head movements when students sit at different distances and angles from the webcam? 
+
+Expected Keywords: 
+
+3D facial landmarks 
+
+Yaw / Pitch / Roll angles 
+
+Facial transformation matrix 
+
+solvePnP 
+
+Neutral position calibration 
+
+Distance-independent measurements 
+
+Camera angle compensation 
+
+What NOT to Say: 
+
+Raw pixel X/Y coordinates 
+
+Hardcoded screen coordinates 
+
+Only 2D bounding box measurements 
+
+Fixed thresholds without calibration 
+
+3. Face Recognition & Identity Verification 
+
+Question: How does the platform verify student identity during the assessment? Which face recognition model is used, how is identity information stored, and how frequently is verification performed? 
+
+Expected Keywords: 
+
+128D / 512D face embeddings 
+
+Cosine similarity 
+
+InsightFace / ArcFace / MobileFaceNet 
+
+Secure biometric template storage 
+
+Encryption 
+
+Login-time verification 
+
+Periodic or event-triggered re-verification 
+
+Liveness detection 
+
+What NOT to Say: 
+
+Raw photographs stored without protection 
+
+Comparing full-resolution photographs every 3 seconds 
+
+Pixel-by-pixel image comparison 
+
+No identity verification after login 
+
+4. Browser vs. Server AI Processing 
+
+Question: Does AI proctoring run in the student's browser or on the server? How does the selected architecture support 600 concurrent students, and what is the infrastructure cost for a 1-hour assessment? 
+
+Expected Keywords: 
+
+Client-side inference 
+
+WebAssembly (WASM) 
+
+WebGL / WebGPU 
+
+Server-side inference comparison 
+
+GPU/API cost estimation 
+
+CPU utilization 
+
+Network bandwidth optimization 
+
+Per-student cost calculation 
+
+What NOT to Say: 
+
+Processing 600 continuous video streams on one small server 
+
+No cost calculation 
+
+Sending every frame to a paid vision API 
+
+Claiming that client-side AI has absolutely no infrastructure cost 
+
+5. False Positive Reduction 
+
+Question: Students naturally blink, look down while typing, and move their heads during coding. How does the platform differentiate normal behavior from suspicious activities? 
+
+Expected Keywords: 
+
+Temporal debouncing 
+
+Sliding window 
+
+Sustained movement detection 
+
+Confidence thresholds 
+
+High / Medium / Low severity classification 
+
+False-positive rate 
+
+Human verification 
+
+Configurable violation rules 
+
+What NOT to Say: 
+
+Flagging violations based on a single frame 
+
+Automatic disqualification for looking down 
+
+No confidence threshold 
+
+Every head movement is considered suspicious 
+
+6. AI Detection Accuracy & Testing 
+
+Question: How has the accuracy of face detection, head movement detection, mobile phone detection, and suspicious activity identification been validated across different devices and environmental conditions? 
+
+Expected Keywords: 
+
+Precision 
+
+Recall 
+
+F1-score 
+
+False-positive rate 
+
+False-negative rate 
+
+Confusion matrix 
+
+Lighting variation testing 
+
+Camera quality testing 
+
+Real-world validation dataset 
+
+What NOT to Say: 
+
+AI detection is 100% accurate 
+
+Pretrained models do not require testing 
+
+No documented accuracy measurements 
+
+Every AI-generated violation is correct 
+
+Expected Demonstration: 
+
+Student looking down while typing 
+
+Student looking sideways 
+
+Student using a mobile phone 
+
+Multiple faces appearing 
+
+Student wearing glasses 
+
+Low-light environment 
+
+Different webcam distances 
+
+ 
+
+Section 2: Infrastructure, Hosting & Scalability 
+
+7. Server & Hosting Architecture (Non-AWS) 
+
+Question: What server, cloud hosting, database, and storage architecture is being used instead of AWS? How does it support 600 concurrent students without performance issues? 
+
+Expected Keywords: 
+
+Railway / Render 
+
+DigitalOcean / Hetzner / Fly.io 
+
+Self-hosted VPS 
+
+Horizontal scaling 
+
+Load balancer 
+
+Cloudflare R2 / Backblaze B2 
+
+MongoDB Atlas / PostgreSQL 
+
+Redis cache 
+
+Autoscaling 
+
+What NOT to Say: 
+
+AWS EC2 / Lambda / Rekognition / S3 
+
+AWS-only architecture 
+
+Single unscaled free-tier server 
+
+Running AI inference, application server, database, and sandbox together on one small machine 
+
+8. Browser Performance & Low-End Device Optimization 
+
+Question: How does the platform ensure that AI proctoring does not slow down the student's browser, code editor, or application execution, particularly on low-end laptops? 
+
+Expected Keywords: 
+
+Adaptive inference frequency 
+
+3–5 second sampling where appropriate 
+
+Downscaled input (e.g., 320×240) 
+
+Web Workers 
+
+WASM / WebGL optimization 
+
+Lazy model loading 
+
+CPU and memory profiling 
+
+Browser performance benchmarking 
+
+What NOT to Say: 
+
+Continuous 60 FPS AI processing without justification 
+
+Full-resolution 1080p inference for every check 
+
+Heavy AI processing on the main UI thread 
+
+No low-end device testing 
+
+9. Concurrent Load Testing 
+
+Question: Has the platform been tested with 600 concurrent students performing coding, code execution, submission, and AI proctoring activities? What were the actual performance results? 
+
+Expected Keywords: 
+
+k6 / JMeter / Locust 
+
+600 concurrent virtual users 
+
+Peak CPU utilization 
+
+RAM consumption 
+
+Requests per second 
+
+P95/P99 response time 
+
+Error rate 
+
+Database connection pooling 
+
+Autoscaling 
+
+Stress testing 
+
+What NOT to Say: 
+
+Testing with 10 students is sufficient 
+
+Cloud infrastructure automatically handles any load 
+
+No load testing required 
+
+Assuming a single server can support 600 users without evidence 
+
+Expected Evidence: 
+
+Load testing report 
+
+CPU/RAM utilization 
+
+Response time 
+
+Failure rate 
+
+Maximum supported concurrency 
+
+10. Internet Disconnection & Exam Recovery 
+
+Question: What happens if a student's internet disconnects, browser crashes, or laptop restarts during the assessment? How is coding progress recovered without losing data? 
+
+Expected Keywords: 
+
+Auto-save 
+
+IndexedDB 
+
+Local caching 
+
+Periodic synchronization 
+
+Session recovery 
+
+Reconnection mechanism 
+
+Server-side examination timer 
+
+Retry queue 
+
+Idempotent submissions 
+
+What NOT to Say: 
+
+Student must restart the examination 
+
+Code is saved only during final submission 
+
+Internet disconnection causes automatic disqualification 
+
+No session recovery mechanism 
+
+ 
+
+Section 3: Violation Capture, Storage & Reporting 
+
+11. Snapshot Capture Strategy 
+
+Question: Does the platform capture and upload student images every 3–5 seconds, or only when suspicious activity is detected? How is network bandwidth optimized? 
+
+Expected Keywords: 
+
+Event-triggered capture 
+
+Violation-only upload 
+
+Cooldown / rate limiting 
+
+JPEG / WebP compression 
+
+Image size optimization 
+
+Local temporary buffering 
+
+Evidence timestamp 
+
+What NOT to Say: 
+
+Uploading images every 3 seconds for all 600 students 
+
+Continuous video uploads without justification 
+
+Uncompressed full-resolution PNG uploads 
+
+No bandwidth optimization 
+
+12. Violation Image Storage & Database Design 
+
+Question: Where are captured violation images stored, and what information is maintained in the database? How are storage costs, security, and retrieval performance optimized? 
+
+Expected Keywords: 
+
+Cloudflare R2 
+
+DigitalOcean Spaces 
+
+Backblaze B2 
+
+MinIO / Supabase Storage 
+
+Pre-signed upload URLs 
+
+Object storage 
+
+Metadata storage 
+
+Image URL / object key 
+
+MongoDB / PostgreSQL 
+
+Encryption and access control 
+
+What NOT to Say: 
+
+Storing Base64 images directly in MongoDB 
+
+Saving images inside SQL tables 
+
+Storing files permanently on local server disks 
+
+Publicly accessible violation images 
+
+13. High / Medium / Low Violation Reports 
+
+Question: How does the platform generate individual student reports and overall assessment analytics based on High, Medium, and Low violations? How are database queries optimized for 600 students? 
+
+Expected Keywords: 
+
+Compound indexes 
+
+(contestId, userId, severity, createdAt) 
+
+Pre-aggregated summary counters 
+
+High / Medium / Low violation counts 
+
+Pagination 
+
+Redis caching 
+
+Asynchronous processing 
+
+Audit trails 
+
+What NOT to Say: 
+
+Scanning all violation logs every time a report is opened 
+
+No database indexing 
+
+Blocking database operations 
+
+Recalculating all statistics for every dashboard request 
+
+14. Real-Time Proctoring Dashboard 
+
+Question: How can administrators monitor 600 students simultaneously, identify high-risk candidates, and review suspicious activities without affecting system performance? 
+
+Expected Keywords: 
+
+Real-time dashboard 
+
+WebSocket / Server-Sent Events 
+
+Event-driven architecture 
+
+Severity-based alerts 
+
+Redis Pub/Sub 
+
+Prioritized event queue 
+
+Student risk score 
+
+Alert deduplication 
+
+Human review workflow 
+
+What NOT to Say: 
+
+Administrator must watch 600 video streams 
+
+Manual page refresh for violations 
+
+Every minor event generates an immediate alert 
+
+Automatic disqualification without evidence review 
+
+ 
+
+Section 4: Exam Security & Data Protection 
+
+15. Browser Tab Switching & Malpractice Detection 
+
+Question: How does the platform detect students switching tabs, opening other applications, copying and pasting code, or accessing unauthorized AI tools during the examination? 
+
+Expected Keywords: 
+
+Page Visibility API 
+
+Window blur/focus events 
+
+Copy-paste monitoring 
+
+Fullscreen monitoring 
+
+Browser event logging 
+
+Configurable violation thresholds 
+
+Secure browser options 
+
+Browser security limitations 
+
+What NOT to Say: 
+
+Normal browser JavaScript can detect every application running on a laptop 
+
+Disabling right-click prevents all malpractice 
+
+Every tab switch results in automatic disqualification 
+
+The browser can identify all external AI usage 
+
+16. Data Privacy, Consent & Retention 
+
+Question: How does the platform protect student facial data, violation screenshots, identity information, and assessment records? What are the retention, access control, and deletion policies? 
+
+Expected Keywords: 
+
+DPDP Act 2023 
+
+DPDP Rules 2025 
+
+Privacy notice and consent requirements 
+
+Purpose limitation 
+
+Data minimization 
+
+Encryption at rest/in transit 
+
+Role-Based Access Control 
+
+Data retention policy 
+
+Automated deletion 
+
+Audit logging 
+
+What NOT to Say: 
+
+Facial data stored indefinitely 
+
+Anyone can access violation screenshots 
+
+No privacy notice or consent assessment required 
+
+No data deletion process 
+
+ 
+
+Section 5: Sandbox & Code Execution 
+
+17. Sandbox Environment for Vibe Coding 
+
+Question: Which sandbox environment is being used to execute students' code securely? How does it support 600 concurrent students without affecting performance, availability, or security? 
+
+Expected Keywords: 
+
+Docker containers 
+
+Judge0 
+
+Piston 
+
+E2B Sandbox 
+
+Isolated execution environment 
+
+CPU/RAM limits 
+
+Execution timeout 
+
+Network isolation 
+
+Container pooling 
+
+Sandbox reuse 
+
+Concurrency management 
+
+Container orchestration 
+
+What NOT to Say: 
+
+Executing student code directly on the application server 
+
+Using eval() or exec() without isolation 
+
+Unlimited CPU/RAM allocation 
+
+One shared execution environment for all students 
+
+Unrestricted internet access 
+
+No resource isolation 
+
+18. Sandbox Security & Malicious Code Prevention 
+
+Question: How does the platform prevent students from executing malicious code that could compromise the server, access other students' files, consume excessive resources, or attack the infrastructure? 
+
+Expected Keywords: 
+
+Container isolation 
+
+seccomp 
+
+AppArmor 
+
+gVisor 
+
+Firecracker microVMs 
+
+Non-root execution 
+
+CPU and memory limits 
+
+Process limits 
+
+Execution timeout 
+
+Network restrictions 
+
+Read-only filesystem 
+
+Sandbox cleanup 
+
+What NOT to Say: 
+
+Docker alone guarantees complete security 
+
+Students can execute anything without restrictions 
+
+All students share one execution container 
+
+No execution timeout 
+
+Unrestricted host access 
+
+ 
+
+Section 6: Vibe Coding Assessment Capability 
+
+19. AI-Assisted Coding & Evaluation 
+
+Question: How does the platform support vibe coding assessments where students use AI to generate, modify, debug, and execute applications? How does the system evaluate students' actual skills rather than only the final AI-generated output? 
+
+Expected Keywords: 
+
+AI-assisted coding 
+
+Prompt history 
+
+AI interaction logs 
+
+Code version history 
+
+Git integration 
+
+Functional test cases 
+
+Code quality evaluation 
+
+Prompt engineering assessment 
+
+Debugging ability 
+
+Project artifact validation 
+
+Evaluation rubric 
+
+What NOT to Say: 
+
+Only the final generated code is evaluated 
+
+Students receive full marks if the application runs 
+
+No tracking of AI interactions 
+
+No evaluation of debugging or problem-solving ability 
+
+No distinction between authorized and unauthorized AI assistance 
+
+Expected Demonstration: 
+
+Student receives a problem statement 
+
+Student generates code using AI 
+
+Student modifies the generated code 
+
+Student executes and debugs the application 
+
+Platform evaluates the final application 
+
+Platform generates an assessment report 
+
+ 
+
+Section 7: Complete Infrastructure & Operational Cost 
+
+20. Complete Cost Analysis for 600 Students 
+
+Question: What is the complete infrastructure and operational cost of conducting a 1-hour vibe coding assessment for 600 concurrent students, including AI proctoring, code execution, sandbox resources, hosting, storage, database, monitoring, and reporting? 
+
+Expected Keywords: 
+
+Per-student cost 
+
+Per-execution cost 
+
+Total assessment cost 
+
+CPU/RAM allocation 
+
+Peak concurrent execution 
+
+Sandbox startup and idle costs 
+
+Cloud hosting cost 
+
+Storage and bandwidth cost 
+
+Database cost 
+
+AI API usage cost 
+
+Autoscaling cost 
+
+Monthly infrastructure estimate 
+
+Cost optimization 
+
+What NOT to Say: 
+
+The entire platform is completely free 
+
+No detailed cost breakdown 
+
+One small server can support all 600 students without evidence 
+
+Unlimited free sandbox execution 
+
+Ignoring CPU/RAM consumption 
+
+Ignoring AI API charges 
+
+Providing only subscription costs without per-assessment calculations 
+
+Expected Cost Comparison: 
+
+The team should compare at least two approaches: 
+
+Self-hosted: Docker + Judge0/Piston 
+
+Managed: E2B or another suitable sandbox provider 
+
+The comparison should cover: 
+
+600 students 
+
+1-hour examination 
+
+Estimated executions per student 
+
+Peak concurrent executions 
+
+CPU and RAM requirements 
+
+Infrastructure cost 
+
+Cost per student 
+
+Total assessment cost 
+
+Monthly cost for multiple assessments 
+
+All estimates should clearly state their assumptions and pricing sources. 
+
+ 

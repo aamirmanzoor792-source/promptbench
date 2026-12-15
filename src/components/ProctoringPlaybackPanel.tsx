@@ -34,6 +34,8 @@ const EVENT_LABELS: Record<string, string> = {
   MULTIPLE_FACES: "Multiple Faces Detected",
   LOOKING_AWAY: "Sustained Gaze Away",
   RAPID_MOVEMENT: "Rapid Movement",
+  MOBILE_PHONE_DETECTED: "Mobile Phone Detected",
+  IDENTITY_MISMATCH: "Identity Mismatch",
   CAMERA_BLOCKED: "Camera Obstructed",
   CAMERA_DISCONNECTED: "Camera Disconnected",
   CAMERA_PERMISSION_DENIED: "Camera/Mic Permission Denied",
@@ -65,9 +67,13 @@ export function ProctoringPlaybackPanel({
   events,
 }: ProctoringPlaybackPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const fixingDurationRef = useRef<boolean>(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [loadedCount, setLoadedCount] = useState<number>(0);
+  const [failedChunks, setFailedChunks] = useState<number[]>([]);
+  const [resolvedDurationSec, setResolvedDurationSec] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -121,42 +127,77 @@ export function ProctoringPlaybackPanel({
     let cancelled = false;
     let createdUrl: string | null = null;
 
+    async function fetchChunkWithRetry(
+      url: string,
+      maxAttempts = 3
+    ): Promise<ArrayBuffer> {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return await res.arrayBuffer();
+        } catch (err) {
+          lastErr = err;
+          if (attempt < maxAttempts - 1) {
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error("Chunk fetch failed");
+    }
+
     async function assembleRecording() {
       setLoading(true);
       setLoadError(null);
       setLoadedCount(0);
+      setFailedChunks([]);
+      setResolvedDurationSec(null);
+      fixingDurationRef.current = false;
 
       try {
         const buffers: Array<ArrayBuffer | null> = new Array(
           orderedRecordings.length
         ).fill(null);
+        const failed: number[] = [];
         let completed = 0;
+        let nextIdx = 0;
 
-        // Fetch chunks in parallel while preserving exact chunk_index order
+        // Bounded concurrency pool (4 workers) + 3x per-chunk auto-retry avoids connection saturation
+        const workerCount = Math.min(4, orderedRecordings.length);
         await Promise.all(
-          orderedRecordings.map(async (rec, idx) => {
-            if (!rec.signedUrl) return;
-            const res = await fetch(rec.signedUrl);
-            if (!res.ok) {
-              throw new Error(
-                `Failed to load chunk #${rec.chunk_index} (HTTP ${res.status})`
-              );
-            }
-            buffers[idx] = await res.arrayBuffer();
-            completed += 1;
-            if (!cancelled) {
-              setLoadedCount(completed);
+          Array.from({ length: workerCount }, async () => {
+            while (!cancelled) {
+              const idx = nextIdx++;
+              if (idx >= orderedRecordings.length) break;
+              const rec = orderedRecordings[idx];
+              if (!rec?.signedUrl) continue;
+              try {
+                buffers[idx] = await fetchChunkWithRetry(rec.signedUrl, 3);
+              } catch {
+                failed.push(rec.chunk_index);
+              } finally {
+                completed += 1;
+                if (!cancelled) {
+                  setLoadedCount(completed);
+                }
+              }
             }
           })
         );
 
         if (cancelled) return;
+        setFailedChunks(failed);
 
         const validParts = buffers.filter(
           (b): b is ArrayBuffer => b !== null && b.byteLength > 0
         );
         if (validParts.length === 0) {
-          throw new Error("No playable video chunks were returned.");
+          throw new Error(
+            "Could not load recording chunks after automatic retries."
+          );
         }
 
         const mimeType = orderedRecordings[0]?.mime_type || "video/webm";
@@ -194,15 +235,56 @@ export function ProctoringPlaybackPanel({
     }
   }, [playbackRate, blobUrl]);
 
+  function handleLoadedMetadata() {
+    const video = videoRef.current;
+    if (!video) return;
+
+    // MediaRecorder WebM blobs often report duration=Infinity; force demuxer scan so seeking works
+    if (!Number.isFinite(video.duration) || video.duration === 0) {
+      if (fixingDurationRef.current) return;
+      fixingDurationRef.current = true;
+      const onSeekedOrUpdate = () => {
+        video.removeEventListener("timeupdate", onSeekedOrUpdate);
+        video.removeEventListener("seeked", onSeekedOrUpdate);
+        fixingDurationRef.current = false;
+        const dur = Number.isFinite(video.duration) ? video.duration : null;
+        setResolvedDurationSec(dur);
+        const target = pendingSeekRef.current ?? 0;
+        pendingSeekRef.current = null;
+        video.currentTime = dur ? Math.min(target, Math.max(0, dur - 0.1)) : target;
+      };
+      video.addEventListener("timeupdate", onSeekedOrUpdate);
+      video.addEventListener("seeked", onSeekedOrUpdate);
+      try {
+        video.currentTime = 1e101;
+      } catch {
+        fixingDurationRef.current = false;
+      }
+      return;
+    }
+
+    setResolvedDurationSec(video.duration);
+    if (pendingSeekRef.current !== null) {
+      const target = pendingSeekRef.current;
+      pendingSeekRef.current = null;
+      video.currentTime = Math.min(target, Math.max(0, video.duration - 0.1));
+    }
+  }
+
   function seekToOffset(offsetMs: number) {
     const video = videoRef.current;
     if (!video) return;
     const targetSec = Math.max(0, offsetMs / 1000 - 1);
+    if (video.readyState < 1 || fixingDurationRef.current || !Number.isFinite(video.duration)) {
+      pendingSeekRef.current = targetSec;
+      return;
+    }
     try {
-      video.currentTime = targetSec;
+      const clamped = Math.min(targetSec, Math.max(0, video.duration - 0.1));
+      video.currentTime = clamped;
       void video.play().catch(() => {});
     } catch {
-      // ignore if media not yet ready
+      pendingSeekRef.current = targetSec;
     }
   }
 
@@ -257,15 +339,27 @@ export function ProctoringPlaybackPanel({
         )}
       </div>
 
-      {orderedRecordings.length === 0 ? (
+      {orderedRecordings.length === 0 && proctoringEvents.length === 0 ? (
         <div className="mt-4 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] p-6 text-center text-xs text-[var(--text-muted)]">
-          No webcam/microphone recording chunks were captured for this session
-          (pre-seeded synthetic session or completed prior to live proctoring).
+          No webcam/microphone recording chunks or proctoring flags were captured for this session.
         </div>
       ) : (
         <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left: Video + Audio Player */}
+          {/* Left: Video + Audio Player (or Event-Only Mode Notice) */}
           <div className="lg:col-span-7">
+            {orderedRecordings.length === 0 ? (
+              <div className="flex aspect-video w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] p-6 text-center text-xs text-[var(--text-muted)]">
+                <Camera className="h-6 w-6 text-[var(--accent)]" />
+                <p className="font-semibold text-[var(--text-primary)]">
+                  Event-Only Snapshot Mode / Short Session
+                </p>
+                <p className="max-w-sm">
+                  No 10s WebM video chunks were uploaded for this session, but all
+                  timestamped proctoring flags and evidence snapshots are listed on the right.
+                </p>
+              </div>
+            ) : (
+            <>
             <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-[var(--border-strong)] bg-slate-950">
               {loading && (
                 <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-slate-950/90 text-xs text-slate-300">
@@ -298,7 +392,14 @@ export function ProctoringPlaybackPanel({
                   src={blobUrl}
                   controls
                   playsInline
-                  preload="metadata"
+                  preload="auto"
+                  onLoadedMetadata={handleLoadedMetadata}
+                  onError={() => {
+                    const code = videoRef.current?.error?.code;
+                    setLoadError(
+                      `Browser could not decode this WebM recording (MediaError ${code ?? "unknown"}). Try downloading the .webm file.`
+                    );
+                  }}
                   className="h-full w-full bg-black object-contain"
                 />
               )}
@@ -307,13 +408,22 @@ export function ProctoringPlaybackPanel({
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="h-3.5 w-3.5" />
-                Approx. recorded length: ~{formatOffset(approxDurationMs)}
+                {resolvedDurationSec !== null
+                  ? `Duration: ${formatOffset(resolvedDurationSec * 1000)}`
+                  : `Approx. recorded length: ~${formatOffset(approxDurationMs)}`}
+                {failedChunks.length > 0 && (
+                  <span className="ml-1 text-amber-500">
+                    ({failedChunks.length} chunk{failedChunks.length > 1 ? "s" : ""} skipped after retry)
+                  </span>
+                )}
               </span>
               <span>
                 Tip: Ensure your browser tab is unmuted to hear candidate
                 microphone audio.
               </span>
             </div>
+            </>
+            )}
           </div>
 
           {/* Right: Interactive Proctoring Anomaly Timeline + Snapshots */}

@@ -3,10 +3,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import {
+  computeNeutralPoseBaseline,
   extractHeadPoseFromMatrix,
   MovementAnomalyDetector,
 } from "@/lib/proctoring/detector";
+import {
+  computeEyeAspectRatio,
+  cosineSimilarity,
+  encryptEmbeddingAES256GCM,
+  extractNormalizedFaceDescriptor,
+} from "@/lib/proctoring/identity";
+import {
+  AdaptiveInferenceGovernor,
+  type GovernorSnapshot,
+} from "@/lib/proctoring/governor";
+import {
+  enqueueOfflineOutbox,
+  flushOfflineOutbox,
+} from "@/lib/offline-outbox";
 import type {
+  HeadPoseAngles,
   ProctoringFlagEvent,
   ProctoringLogItem,
 } from "@/lib/proctoring/types";
@@ -26,15 +42,20 @@ interface UseProctoringOptions {
   chunkDurationMs?: number;
   sampleIntervalMs?: number;
   trackAudioLevel?: boolean;
+  captureMode?: "event_only" | "chunked_video";
 }
 
 const MEDIAPIPE_WASM_URL =
   "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm";
 const FACE_LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const OBJECT_DETECTOR_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite";
+
+const ID_REVERIFY_INTERVAL_MS = 120_000; // 120s periodic biometric check
 
 function computeAverageBrightness(
-  ctx: CanvasRenderingContext2D,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   width: number,
   height: number
 ): number {
@@ -53,10 +74,25 @@ export function useProctoring({
   chunkDurationMs = 10_000,
   sampleIntervalMs = 600,
   trackAudioLevel = true,
+  captureMode = process.env.NEXT_PUBLIC_PROCTORING_MODE === "event_only"
+    ? "event_only"
+    : "chunked_video",
 }: UseProctoringOptions) {
   const [status, setStatus] = useState<ProctoringStatus>("idle");
   const [isRecording, setIsRecording] = useState(false);
   const [modelReady, setModelReady] = useState(false);
+  const [phoneDetectorReady, setPhoneDetectorReady] = useState(false);
+  const [poseCalibrated, setPoseCalibrated] = useState(false);
+  const [poseBaseline, setPoseBaseline] = useState<HeadPoseAngles | null>(null);
+  const [livenessVerified, setLivenessVerified] = useState(false);
+  const [identityEnrolled, setIdentityEnrolled] = useState(false);
+  const [governorState, setGovernorState] = useState<GovernorSnapshot>({
+    tier: "standard",
+    sampleIntervalMs,
+    objectDetectorStride: 4,
+    avgInferenceMs: 0,
+    offscreenSupported: typeof OffscreenCanvas !== "undefined",
+  });
   const [micActive, setMicActive] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [recentFlags, setRecentFlags] = useState<ProctoringLogItem[]>([]);
@@ -68,6 +104,17 @@ export function useProctoring({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const detectorRef = useRef<MovementAnomalyDetector | null>(null);
+  const governorRef = useRef<AdaptiveInferenceGovernor>(
+    new AdaptiveInferenceGovernor(sampleIntervalMs)
+  );
+  const calibrationSamplesRef = useRef<HeadPoseAngles[]>([]);
+  const baselineDescriptorRef = useRef<number[] | null>(null);
+  const lastIdCheckMsRef = useRef<number>(0);
+  const needRecoveryIdCheckRef = useRef<boolean>(false);
+  const blinkStateRef = useRef<{ sawClosed: boolean; blinks: number }>({
+    sawClosed: false,
+    blinks: 0,
+  });
   const chunkIndexRef = useRef(0);
   const startedAtRef = useRef<number>(Date.now());
   const supabaseRef = useRef(createClient());
@@ -105,13 +152,25 @@ export function useProctoring({
     const video = videoElRef.current;
     if (!video || video.videoWidth === 0 || video.videoHeight === 0) return null;
 
+    const targetW = 320;
+    const targetH = Math.round((video.videoHeight / video.videoWidth) * targetW);
+
+    if (typeof OffscreenCanvas !== "undefined") {
+      const oc = new OffscreenCanvas(targetW, targetH);
+      const ctx = oc.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+        return oc.convertToBlob({ type: "image/jpeg", quality: 0.72 });
+      }
+    }
+
     const canvas = document.createElement("canvas");
-    canvas.width = 320;
-    canvas.height = Math.round((video.videoHeight / video.videoWidth) * 320);
+    canvas.width = targetW;
+    canvas.height = targetH;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(video, 0, 0, targetW, targetH);
     return new Promise((resolve) => {
       canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.72);
     });
@@ -125,12 +184,45 @@ export function useProctoring({
         try {
           const blob = await captureSnapshotBlob();
           if (blob) {
-            const path = `${sessionId}/${Date.now()}-${flag.eventType.toLowerCase()}.jpg`;
-            const { error } = await supabaseRef.current.storage
-              .from("proctoring-snapshots")
-              .upload(path, blob, { contentType: "image/jpeg", upsert: false });
-            if (!error) {
-              snapshotPath = path;
+            // Try direct R2 pre-signed PUT first; fall back seamlessly to Supabase private storage
+            const presignRes = await fetch(
+              `/api/sessions/${sessionId}/proctoring/presign`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  eventType: flag.eventType,
+                  contentType: "image/jpeg",
+                }),
+              }
+            ).catch(() => null);
+
+            if (presignRes?.ok) {
+              const presign = (await presignRes.json()) as {
+                provider: string;
+                objectKey: string;
+                uploadUrl: string | null;
+              };
+              if (presign.provider === "cloudflare_r2" && presign.uploadUrl) {
+                const putRes = await fetch(presign.uploadUrl, {
+                  method: "PUT",
+                  headers: { "Content-Type": "image/jpeg" },
+                  body: blob,
+                });
+                if (putRes.ok) {
+                  snapshotPath = `r2://${presign.objectKey}`;
+                }
+              }
+            }
+
+            if (!snapshotPath) {
+              const path = `${sessionId}/${Date.now()}-${flag.eventType.toLowerCase()}.jpg`;
+              const { error } = await supabaseRef.current.storage
+                .from("proctoring-snapshots")
+                .upload(path, blob, { contentType: "image/jpeg", upsert: false });
+              if (!error) {
+                snapshotPath = path;
+              }
             }
           }
         } catch {
@@ -150,14 +242,24 @@ export function useProctoring({
       };
       setRecentFlags((prev) => [optimisticItem, ...prev].slice(0, 20));
 
+      const eventEndpoint = `/api/sessions/${sessionId}/proctoring/events`;
+      const eventBody = JSON.stringify({ events: [payload] });
+
       try {
-        await fetch(`/api/sessions/${sessionId}/proctoring/events`, {
+        const res = await fetch(eventEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ events: [payload] }),
+          body: eventBody,
         });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
       } catch {
-        // Keep UI resilient if network drops momentarily
+        // Queue failed telemetry into IndexedDB offline outbox for automatic retry on reconnect
+        await enqueueOfflineOutbox({
+          url: eventEndpoint,
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: eventBody,
+        });
       }
     },
     [captureSnapshotBlob, sessionId]
@@ -221,6 +323,16 @@ export function useProctoring({
     setStatus("idle");
   }, []);
 
+  // Flush queued offline proctoring events whenever connectivity returns
+  useEffect(() => {
+    if (!enabled) return;
+    const onOnline = () => {
+      void flushOfflineOutbox();
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [enabled]);
+
   useEffect(() => {
     if (!enabled) {
       stopProctoring();
@@ -228,22 +340,30 @@ export function useProctoring({
     }
 
     let cancelled = false;
-    let intervalId: number | null = null;
+    let loopTimerId: number | null = null;
     let modelLoadTimerId: number | null = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let faceLandmarker: any = null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let objectDetector: any = null;
     let analyser: AnalyserNode | null = null;
     let audioSamples: Uint8Array<ArrayBuffer> | null = null;
     let loudAudioStartMs: number | null = null;
     let lastLoudAudioFlagMs = 0;
     let lastProcessedVideoTime = -1;
     let lastReportedAudioLevel = -1;
+    let tickCounter = 0;
+    let lastPhoneConfidence = 0;
+    let hadMissingOrBlocked = false;
 
     async function start() {
       setStatus("requesting_media");
       setErrorMessage(null);
       startedAtRef.current = Date.now();
       detectorRef.current = new MovementAnomalyDetector(startedAtRef.current);
+      governorRef.current = new AdaptiveInferenceGovernor(sampleIntervalMs);
+      calibrationSamplesRef.current = [];
+      baselineDescriptorRef.current = null;
 
       if (typeof window !== "undefined" && !window.isSecureContext) {
         setStatus("insecure_context");
@@ -296,7 +416,6 @@ export function useProctoring({
       streamRef.current = stream;
       bindStreamToVideo(videoElRef.current, stream);
 
-      // Monitor video track disconnect
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.onended = () => {
@@ -313,7 +432,6 @@ export function useProctoring({
         };
       }
 
-      // Monitor audio track disconnect & set up Web Audio level analyser
       const audioTrack = stream.getAudioTracks()[0];
       if (audioTrack) {
         setMicActive(true);
@@ -339,43 +457,42 @@ export function useProctoring({
           audioSamples = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
           audioCtxRef.current = audioCtx;
         } catch {
-          // Non-fatal: still record audio via MediaRecorder
+          // Non-fatal
         }
       }
 
-      // Start chunked MediaRecorder (video + audio) with lightweight bitrates to avoid UI/CPU lag
-      try {
-        const preferredMime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
-          ? "video/webm;codecs=vp8,opus"
-          : MediaRecorder.isTypeSupported("video/webm")
-            ? "video/webm"
-            : "";
+      if (captureMode === "chunked_video") {
+        try {
+          const preferredMime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
+            ? "video/webm;codecs=vp8,opus"
+            : MediaRecorder.isTypeSupported("video/webm")
+              ? "video/webm"
+              : "";
 
-        const recorderOptions: MediaRecorderOptions = {
-          videoBitsPerSecond: 250_000,
-          audioBitsPerSecond: 32_000,
-          ...(preferredMime ? { mimeType: preferredMime } : {}),
-        };
+          const recorderOptions: MediaRecorderOptions = {
+            videoBitsPerSecond: 250_000,
+            audioBitsPerSecond: 32_000,
+            ...(preferredMime ? { mimeType: preferredMime } : {}),
+          };
 
-        const recorder = new MediaRecorder(stream, recorderOptions);
-
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) {
-            const idx = chunkIndexRef.current++;
-            void uploadRecordingChunk(ev.data, idx);
-          }
-        };
-
-        recorder.start(chunkDurationMs);
-        recorderRef.current = recorder;
-        setIsRecording(true);
-      } catch {
-        // Recording unsupported, continue with live CV/audio detection
+          const recorder = new MediaRecorder(stream, recorderOptions);
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) {
+              const idx = chunkIndexRef.current++;
+              void uploadRecordingChunk(ev.data, idx);
+            }
+          };
+          recorder.start(chunkDurationMs);
+          recorderRef.current = recorder;
+          setIsRecording(true);
+        } catch {
+          // Recording unsupported, continue with CV/audio edge monitoring
+        }
       }
 
       setStatus("active");
 
-      // Defer MediaPipe FaceLandmarker load slightly so the live camera preview renders instantaneously
+      // Defer MediaPipe WASM/WebGL model loading +150ms so camera preview renders instantaneously
       modelLoadTimerId = window.setTimeout(async () => {
         if (cancelled) return;
         try {
@@ -398,115 +515,269 @@ export function useProctoring({
           }
           faceLandmarker = landmarker;
           setModelReady(true);
+
+          // Load EfficientDet-Lite0 ObjectDetector lazily for mobile phone detection
+          try {
+            const objDet = await vision.ObjectDetector.createFromOptions(fileset, {
+              baseOptions: {
+                modelAssetPath: OBJECT_DETECTOR_MODEL_URL,
+                delegate: "GPU",
+              },
+              runningMode: "VIDEO",
+              scoreThreshold: 0.55,
+              maxResults: 4,
+              categoryAllowlist: ["cell phone", "book"],
+            });
+            if (cancelled) {
+              objDet.close();
+              return;
+            }
+            objectDetector = objDet;
+            setPhoneDetectorReady(true);
+          } catch {
+            if (!cancelled) setPhoneDetectorReady(false);
+          }
         } catch {
           if (!cancelled) setModelReady(false);
         }
       }, 150);
 
-      const sampleCanvas = document.createElement("canvas");
-      sampleCanvas.width = 32;
-      sampleCanvas.height = 24;
-      const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+      // OffscreenCanvas when available to keep DOM canvas churn off main layout
+      const sampleW = 32;
+      const sampleH = 24;
+      const sampleCanvas =
+        typeof OffscreenCanvas !== "undefined"
+          ? new OffscreenCanvas(sampleW, sampleH)
+          : document.createElement("canvas");
+      sampleCanvas.width = sampleW;
+      sampleCanvas.height = sampleH;
+      const sampleCtx = sampleCanvas.getContext("2d", {
+        willReadFrequently: true,
+      }) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
 
-      intervalId = window.setInterval(() => {
+      const runTick = () => {
+        if (cancelled) return;
         const video = videoElRef.current;
         const detector = detectorRef.current;
-        if (!detector) return;
+        let nextInterval = governorRef.current.getSnapshot().sampleIntervalMs;
 
-        // Re-bind if a newly mounted video element lost its stream reference
-        if (video && streamRef.current && video.srcObject !== streamRef.current) {
-          bindStreamToVideo(video, streamRef.current);
-        }
-
-        const nowMs = Date.now();
-
-        // Audio level + sustained loud background audio check
-        if (analyser && audioSamples) {
-          analyser.getByteTimeDomainData(audioSamples);
-          let sumSq = 0;
-          for (let i = 0; i < audioSamples.length; i++) {
-            const norm = (audioSamples[i] - 128) / 128;
-            sumSq += norm * norm;
+        if (detector) {
+          if (video && streamRef.current && video.srcObject !== streamRef.current) {
+            bindStreamToVideo(video, streamRef.current);
           }
-          const rms = Math.sqrt(sumSq / audioSamples.length);
-          const level = Math.min(100, Math.round(rms * 260));
+
+          const nowMs = Date.now();
+
+          // Audio RMS level + sustained loud background audio check
+          if (analyser && audioSamples) {
+            analyser.getByteTimeDomainData(audioSamples);
+            let sumSq = 0;
+            for (let i = 0; i < audioSamples.length; i++) {
+              const norm = (audioSamples[i] - 128) / 128;
+              sumSq += norm * norm;
+            }
+            const rms = Math.sqrt(sumSq / audioSamples.length);
+            const level = Math.min(100, Math.round(rms * 260));
+            if (
+              trackAudioLevelRef.current &&
+              Math.abs(level - lastReportedAudioLevel) >= 3
+            ) {
+              lastReportedAudioLevel = level;
+              setAudioLevel(level);
+            }
+
+            if (level >= 45) {
+              if (loudAudioStartMs === null) {
+                loudAudioStartMs = nowMs;
+              } else if (
+                nowMs - loudAudioStartMs >= 3000 &&
+                nowMs - lastLoudAudioFlagMs >= 15_000
+              ) {
+                lastLoudAudioFlagMs = nowMs;
+                void reportFlag({
+                  eventType: "LOUD_AUDIO_DETECTED",
+                  severity: "medium",
+                  confidence: 0.85,
+                  sessionOffsetMs: nowMs - startedAtRef.current,
+                  metadata: {
+                    audioLevel: level,
+                    durationMs: nowMs - loudAudioStartMs,
+                  },
+                });
+              }
+            } else {
+              loudAudioStartMs = null;
+            }
+          }
+
           if (
-            trackAudioLevelRef.current &&
-            Math.abs(level - lastReportedAudioLevel) >= 3
+            video &&
+            video.readyState >= 2 &&
+            video.videoWidth > 0 &&
+            video.currentTime !== lastProcessedVideoTime
           ) {
-            lastReportedAudioLevel = level;
-            setAudioLevel(level);
-          }
+            lastProcessedVideoTime = video.currentTime;
+            tickCounter += 1;
 
-          if (level >= 45) {
-            if (loudAudioStartMs === null) {
-              loudAudioStartMs = nowMs;
-            } else if (nowMs - loudAudioStartMs >= 3000 && nowMs - lastLoudAudioFlagMs >= 15_000) {
-              lastLoudAudioFlagMs = nowMs;
-              void reportFlag({
-                eventType: "LOUD_AUDIO_DETECTED",
-                severity: "medium",
-                confidence: 0.85,
-                sessionOffsetMs: nowMs - startedAtRef.current,
-                metadata: { audioLevel: level, durationMs: nowMs - loudAudioStartMs },
-              });
+            let brightness = 128;
+            if (sampleCtx) {
+              sampleCtx.drawImage(video, 0, 0, sampleW, sampleH);
+              brightness = computeAverageBrightness(sampleCtx, sampleW, sampleH);
             }
-          } else {
-            loudAudioStartMs = null;
-          }
-        }
 
-        if (!video || video.readyState < 2 || video.videoWidth === 0) return;
-        if (video.currentTime === lastProcessedVideoTime) return;
-        lastProcessedVideoTime = video.currentTime;
+            let faceCount = 1;
+            let headPose: HeadPoseAngles | null = null;
+            let nosePoint: { x: number; y: number } | null = null;
+            let identitySimilarity: number | null = null;
 
-        let brightness = 128;
-        if (sampleCtx) {
-          sampleCtx.drawImage(video, 0, 0, sampleCanvas.width, sampleCanvas.height);
-          brightness = computeAverageBrightness(
-            sampleCtx,
-            sampleCanvas.width,
-            sampleCanvas.height
-          );
-        }
+            const tInferStart = performance.now();
 
-        let faceCount = 1;
-        let headPose = null;
-        let nosePoint: { x: number; y: number } | null = null;
+            if (faceLandmarker) {
+              try {
+                const result = faceLandmarker.detectForVideo(video, performance.now());
+                const landmarks = result.faceLandmarks ?? [];
+                faceCount = landmarks.length;
 
-        if (faceLandmarker) {
-          try {
-            const result = faceLandmarker.detectForVideo(video, performance.now());
-            const landmarks = result.faceLandmarks ?? [];
-            faceCount = landmarks.length;
+                if (faceCount >= 1 && landmarks[0]) {
+                  const primaryLm = landmarks[0];
+                  const nose = primaryLm[1];
+                  if (nose) {
+                    nosePoint = { x: nose.x, y: nose.y };
+                  }
+                  const matrix = result.facialTransformationMatrixes?.[0]?.data;
+                  if (matrix) {
+                    headPose = extractHeadPoseFromMatrix(matrix);
+                  }
 
-            if (faceCount >= 1) {
-              const nose = landmarks[0]?.[1];
-              if (nose) {
-                nosePoint = { x: nose.x, y: nose.y };
-              }
-              const matrix = result.facialTransformationMatrixes?.[0]?.data;
-              if (matrix) {
-                headPose = extractHeadPoseFromMatrix(matrix);
+                  // 1. Neutral 5-frame pose calibration at exam start
+                  if (headPose && calibrationSamplesRef.current.length < 5) {
+                    calibrationSamplesRef.current.push(headPose);
+                    if (calibrationSamplesRef.current.length === 5) {
+                      const base = computeNeutralPoseBaseline(
+                        calibrationSamplesRef.current
+                      );
+                      if (base) {
+                        detector.setPoseBaseline(base);
+                        setPoseBaseline(base);
+                        setPoseCalibrated(true);
+                      }
+                    }
+                  }
+
+                  // 2. Passive EAR blink / micro-motion liveness check
+                  const ear = computeEyeAspectRatio(primaryLm);
+                  if (ear < 0.21) {
+                    blinkStateRef.current.sawClosed = true;
+                  } else if (blinkStateRef.current.sawClosed && ear > 0.24) {
+                    blinkStateRef.current.sawClosed = false;
+                    blinkStateRef.current.blinks += 1;
+                    if (blinkStateRef.current.blinks >= 1) {
+                      setLivenessVerified(true);
+                    }
+                  }
+
+                  // 3. Biometric baseline enrollment + 120s periodic + post-recovery verification
+                  const shouldVerifyId =
+                    baselineDescriptorRef.current === null ||
+                    needRecoveryIdCheckRef.current ||
+                    nowMs - lastIdCheckMsRef.current >= ID_REVERIFY_INTERVAL_MS;
+
+                  if (shouldVerifyId) {
+                    const desc = extractNormalizedFaceDescriptor(primaryLm);
+                    if (desc) {
+                      if (baselineDescriptorRef.current === null) {
+                        baselineDescriptorRef.current = desc;
+                        lastIdCheckMsRef.current = nowMs;
+                        setIdentityEnrolled(true);
+                        // Persist AES-256-GCM encrypted embedding digest for session audit
+                        void encryptEmbeddingAES256GCM(desc, sessionId)
+                          .then((enc) =>
+                            fetch(`/api/sessions/${sessionId}`, {
+                              method: "PATCH",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                face_embedding_enc: `${enc.ivB64}:${enc.ciphertextB64}`,
+                              }),
+                            })
+                          )
+                          .catch(() => {});
+                      } else {
+                        identitySimilarity = cosineSimilarity(
+                          baselineDescriptorRef.current,
+                          desc
+                        );
+                        lastIdCheckMsRef.current = nowMs;
+                        needRecoveryIdCheckRef.current = false;
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // Skip transient frame inference error
               }
             }
-          } catch {
-            // Skip transient frame inference error
+
+            if (brightness < 18 || faceCount === 0) {
+              hadMissingOrBlocked = true;
+            } else if (hadMissingOrBlocked && faceCount >= 1) {
+              hadMissingOrBlocked = false;
+              needRecoveryIdCheckRef.current = true;
+            }
+
+            // Low-frequency EfficientDet-Lite0 mobile phone scan (every N ticks per governor)
+            const govSnapshot = governorRef.current.getSnapshot();
+            if (
+              objectDetector &&
+              tickCounter % govSnapshot.objectDetectorStride === 0
+            ) {
+              try {
+                const objRes = objectDetector.detectForVideo(video, performance.now());
+                const detections = objRes?.detections ?? [];
+                let maxPhone = 0;
+                for (const det of detections) {
+                  for (const cat of det.categories ?? []) {
+                    if (
+                      cat.categoryName === "cell phone" &&
+                      typeof cat.score === "number" &&
+                      cat.score > maxPhone
+                    ) {
+                      maxPhone = cat.score;
+                    }
+                  }
+                }
+                lastPhoneConfidence = maxPhone;
+              } catch {
+                lastPhoneConfidence = 0;
+              }
+            }
+
+            const inferDuration = performance.now() - tInferStart;
+            const updatedGov = governorRef.current.recordInference(inferDuration);
+            nextInterval = updatedGov.sampleIntervalMs;
+            if (tickCounter % 5 === 0) {
+              setGovernorState(updatedGov);
+            }
+
+            const flags = detector.evaluate({
+              timestampMs: nowMs,
+              faceCount,
+              headPose,
+              nosePoint,
+              frameBrightness: brightness,
+              phoneConfidence: lastPhoneConfidence,
+              identitySimilarity,
+            });
+
+            for (const flag of flags) {
+              void reportFlag(flag);
+            }
           }
         }
 
-        const flags = detector.evaluate({
-          timestampMs: nowMs,
-          faceCount,
-          headPose,
-          nosePoint,
-          frameBrightness: brightness,
-        });
+        loopTimerId = window.setTimeout(runTick, nextInterval);
+      };
 
-        for (const flag of flags) {
-          void reportFlag(flag);
-        }
-      }, sampleIntervalMs);
+      loopTimerId = window.setTimeout(runTick, sampleIntervalMs);
     }
 
     void start();
@@ -514,10 +785,17 @@ export function useProctoring({
     return () => {
       cancelled = true;
       if (modelLoadTimerId !== null) window.clearTimeout(modelLoadTimerId);
-      if (intervalId !== null) window.clearInterval(intervalId);
+      if (loopTimerId !== null) window.clearTimeout(loopTimerId);
       if (faceLandmarker?.close) {
         try {
           faceLandmarker.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (objectDetector?.close) {
+        try {
+          objectDetector.close();
         } catch {
           // ignore
         }
@@ -529,6 +807,8 @@ export function useProctoring({
     retryToken,
     chunkDurationMs,
     sampleIntervalMs,
+    captureMode,
+    sessionId,
     bindStreamToVideo,
     reportFlag,
     stopProctoring,
@@ -540,6 +820,12 @@ export function useProctoring({
     status,
     isRecording,
     modelReady,
+    phoneDetectorReady,
+    poseCalibrated,
+    poseBaseline,
+    livenessVerified,
+    identityEnrolled,
+    governorState,
     micActive,
     audioLevel,
     recentFlags,

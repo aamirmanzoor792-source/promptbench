@@ -353,21 +353,56 @@ export function AssessmentWorkspace({
       });
     }
 
+    let blurTimerId: number | null = null;
+    let lastInternalPointerDownAt = 0;
+
+    function onInternalPointerDown() {
+      lastInternalPointerDownAt = Date.now();
+      if (blurTimerId !== null) {
+        window.clearTimeout(blurTimerId);
+        blurTimerId = null;
+      }
+    }
+
     function onVisibilityChange() {
       if (document.hidden) {
+        if (blurTimerId !== null) {
+          window.clearTimeout(blurTimerId);
+          blurTimerId = null;
+        }
         recordTabSwitch("tab_hidden");
       }
     }
 
     function onWindowBlur() {
-      recordTabSwitch("window_blur");
+      // Ignore transient blurs caused by clicking in-page UI (e.g. camera window controls)
+      if (Date.now() - lastInternalPointerDownAt < 350) return;
+      if (blurTimerId !== null) window.clearTimeout(blurTimerId);
+      blurTimerId = window.setTimeout(() => {
+        blurTimerId = null;
+        if (!document.hasFocus()) {
+          recordTabSwitch("window_blur");
+        }
+      }, 250);
     }
 
+    function onWindowFocus() {
+      if (blurTimerId !== null) {
+        window.clearTimeout(blurTimerId);
+        blurTimerId = null;
+      }
+    }
+
+    document.addEventListener("pointerdown", onInternalPointerDown, true);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("focus", onWindowFocus);
     return () => {
+      if (blurTimerId !== null) window.clearTimeout(blurTimerId);
+      document.removeEventListener("pointerdown", onInternalPointerDown, true);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("focus", onWindowFocus);
     };
   }, [session.id, session.phase]);
 

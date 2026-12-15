@@ -178,6 +178,14 @@ export function useProctoring({
 
   const reportFlag = useCallback(
     async (flag: ProctoringFlagEvent) => {
+      // Surface warning/log in UI immediately before snapshot capture & network upload.
+      const optimisticItem: ProctoringLogItem = {
+        ...flag,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+      };
+      setRecentFlags((prev) => [optimisticItem, ...prev].slice(0, 20));
+
       let snapshotPath: string | undefined;
 
       if (flag.severity !== "low") {
@@ -234,13 +242,6 @@ export function useProctoring({
         ...flag,
         ...(snapshotPath ? { snapshotPath } : {}),
       };
-
-      const optimisticItem: ProctoringLogItem = {
-        ...payload,
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        createdAt: new Date().toISOString(),
-      };
-      setRecentFlags((prev) => [optimisticItem, ...prev].slice(0, 20));
 
       const eventEndpoint = `/api/sessions/${sessionId}/proctoring/events`;
       const eventBody = JSON.stringify({ events: [payload] });
@@ -518,16 +519,29 @@ export function useProctoring({
 
           // Load EfficientDet-Lite0 ObjectDetector lazily for mobile phone detection
           try {
-            const objDet = await vision.ObjectDetector.createFromOptions(fileset, {
-              baseOptions: {
-                modelAssetPath: OBJECT_DETECTOR_MODEL_URL,
-                delegate: "GPU",
-              },
-              runningMode: "VIDEO",
-              scoreThreshold: 0.55,
-              maxResults: 4,
-              categoryAllowlist: ["cell phone", "book"],
-            });
+            let objDet: Awaited<
+              ReturnType<typeof vision.ObjectDetector.createFromOptions>
+            > | null = null;
+            for (const delegate of ["GPU", "CPU"] as const) {
+              try {
+                objDet = await vision.ObjectDetector.createFromOptions(fileset, {
+                  baseOptions: {
+                    modelAssetPath: OBJECT_DETECTOR_MODEL_URL,
+                    delegate,
+                  },
+                  runningMode: "VIDEO",
+                  scoreThreshold: 0.4,
+                  maxResults: 6,
+                  categoryAllowlist: ["cell phone", "book"],
+                });
+                break;
+              } catch {
+                // fallback to CPU delegate if GPU fails
+              }
+            }
+            if (!objDet) {
+              throw new Error("ObjectDetector failed on GPU and CPU delegates");
+            }
             if (cancelled) {
               objDet.close();
               return;
@@ -590,8 +604,8 @@ export function useProctoring({
               if (loudAudioStartMs === null) {
                 loudAudioStartMs = nowMs;
               } else if (
-                nowMs - loudAudioStartMs >= 3000 &&
-                nowMs - lastLoudAudioFlagMs >= 15_000
+                nowMs - loudAudioStartMs >= 1500 &&
+                nowMs - lastLoudAudioFlagMs >= 12_000
               ) {
                 lastLoudAudioFlagMs = nowMs;
                 void reportFlag({
@@ -728,7 +742,7 @@ export function useProctoring({
             const govSnapshot = governorRef.current.getSnapshot();
             if (
               objectDetector &&
-              tickCounter % govSnapshot.objectDetectorStride === 0
+              (tickCounter === 1 || tickCounter % govSnapshot.objectDetectorStride === 0)
             ) {
               try {
                 const objRes = objectDetector.detectForVideo(video, performance.now());

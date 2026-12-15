@@ -115,6 +115,20 @@ describe("Proctoring v2, Identity, Governor, R2 & Security Hardening", () => {
     expect(flagged[0].severity).toBe("high");
   });
 
+  it("flags MOBILE_PHONE_DETECTED spontaneously on first frame with default config", () => {
+    const detector = new MovementAnomalyDetector(0);
+    const flagged = detector.evaluate({
+      timestampMs: 500,
+      faceCount: 1,
+      headPose: { yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
+      nosePoint: { x: 0.5, y: 0.5 },
+      frameBrightness: 120,
+      phoneConfidence: 0.45,
+    });
+    expect(flagged.some((e) => e.eventType === "MOBILE_PHONE_DETECTED")).toBe(true);
+    expect(flagged.find((e) => e.eventType === "MOBILE_PHONE_DETECTED")?.severity).toBe("high");
+  });
+
   it("computes EAR liveness, 128-D face similarity, and AES-256-GCM encrypted embeddings", async () => {
     const openLm = makeMockLandmarks(true);
     const closedLm = makeMockLandmarks(false);

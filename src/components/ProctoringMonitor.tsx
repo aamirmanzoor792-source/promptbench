@@ -199,6 +199,24 @@ export function ProctoringMonitor({
     trackAudioLevel: !gateDismissed,
   });
 
+  const [activeWarningId, setActiveWarningId] = useState<string | null>(null);
+  const lastSeenFlagIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const latest = recentFlags[0];
+    if (!latest || latest.id === lastSeenFlagIdRef.current) return;
+    lastSeenFlagIdRef.current = latest.id;
+    setActiveWarningId(latest.id);
+    const timer = window.setTimeout(() => {
+      setActiveWarningId((curr) => (curr === latest.id ? null : curr));
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [recentFlags]);
+
+  const activeWarning = activeWarningId
+    ? recentFlags.find((f) => f.id === activeWarningId) ?? null
+    : null;
+
   if (isSubmitted) return null;
 
   const isReady = status === "active" && micActive && dpdpConsent;
@@ -348,6 +366,21 @@ export function ProctoringMonitor({
         </div>
       )}
 
+      {/* Spontaneous live proctoring warning banner */}
+      {!showGateModal && activeWarning && (
+        <div
+          role="alert"
+          className={`fixed left-1/2 top-14 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold shadow-2xl backdrop-blur ${
+            activeWarning.severity === "high"
+              ? "border-rose-500/80 bg-rose-950/95 text-rose-100"
+              : "border-amber-500/80 bg-amber-950/95 text-amber-100"
+          }`}
+        >
+          <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+          <span>Proctoring Warning: {EVENT_LABELS[activeWarning.eventType]}</span>
+        </div>
+      )}
+
       {/* Compact movable & resizable floating monitor during the assessment */}
       {!showGateModal && (
         <div
@@ -421,6 +454,12 @@ export function ProctoringMonitor({
                 autoPlay
                 className="h-full w-full -scale-x-100 transform-gpu object-cover will-change-transform"
               />
+              {activeWarning && (
+                <div className="absolute inset-x-1.5 bottom-1.5 flex items-center gap-1.5 rounded bg-rose-950/90 px-2 py-1 text-[10px] font-semibold text-rose-200 ring-1 ring-rose-500/70">
+                  <ShieldAlert className="h-3 w-3 shrink-0 text-rose-400" />
+                  <span className="truncate">{EVENT_LABELS[activeWarning.eventType]}</span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between text-[11px] text-slate-400">

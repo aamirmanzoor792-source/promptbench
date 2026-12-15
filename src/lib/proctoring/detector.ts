@@ -295,10 +295,13 @@ export class MovementAnomalyDetector {
       return;
     }
 
-    const start = this.conditionStart.get(type);
+    let start = this.conditionStart.get(type);
     if (start === undefined) {
       this.conditionStart.set(type, nowMs);
-      return;
+      start = nowMs;
+      if (requiredDurationMs > 0) {
+        return;
+      }
     }
 
     if (nowMs - start >= requiredDurationMs && this.canEmit(type, nowMs)) {

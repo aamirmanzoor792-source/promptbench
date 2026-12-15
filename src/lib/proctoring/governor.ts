@@ -60,7 +60,7 @@ export class AdaptiveInferenceGovernor {
         : this.baseIntervalMs;
 
     const objectDetectorStride =
-      this.tier === "eco" ? 2 : this.tier === "balanced" ? 3 : 4;
+      this.tier === "eco" ? 2 : this.tier === "balanced" ? 2 : 2;
 
     return {
       tier: this.tier,

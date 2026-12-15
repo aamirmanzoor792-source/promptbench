@@ -63,19 +63,19 @@ export interface DetectorConfig {
 }
 
 export const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
-  faceMissingDurationMs: 4000,
-  multipleFacesDurationMs: 2000,
-  lookingAwayDurationMs: 3000,
-  lookingDownDurationMs: 4500,
-  cameraBlockedDurationMs: 3000,
-  mobilePhoneDurationMs: 1500,
+  faceMissingDurationMs: 2000,
+  multipleFacesDurationMs: 600,
+  lookingAwayDurationMs: 1500,
+  lookingDownDurationMs: 2500,
+  cameraBlockedDurationMs: 1000,
+  mobilePhoneDurationMs: 0,
   maxYawDeg: 30,
   maxPitchUpDeg: 25,
   maxPitchDownDeg: 28,
-  minPhoneConfidence: 0.6,
+  minPhoneConfidence: 0.42,
   minIdentitySimilarity: 0.68,
   rapidMovementDelta: 0.18,
   darkFrameThreshold: 18,
-  cooldownMs: 12000,
+  cooldownMs: 8000,
   poseBaseline: null,
 };

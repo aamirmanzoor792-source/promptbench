@@ -50,7 +50,7 @@ const MEDIAPIPE_WASM_URL =
 const FACE_LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 const OBJECT_DETECTOR_MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite";
+  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
 
 const ID_REVERIFY_INTERVAL_MS = 120_000; // 120s periodic biometric check
 
@@ -522,7 +522,7 @@ export function useProctoring({
             let objDet: Awaited<
               ReturnType<typeof vision.ObjectDetector.createFromOptions>
             > | null = null;
-            for (const delegate of ["GPU", "CPU"] as const) {
+            for (const delegate of ["CPU", "GPU"] as const) {
               try {
                 objDet = await vision.ObjectDetector.createFromOptions(fileset, {
                   baseOptions: {
@@ -530,13 +530,13 @@ export function useProctoring({
                     delegate,
                   },
                   runningMode: "VIDEO",
-                  scoreThreshold: 0.4,
-                  maxResults: 6,
-                  categoryAllowlist: ["cell phone", "book"],
+                  scoreThreshold: 0.28,
+                  maxResults: 8,
+                  categoryAllowlist: ["cell phone", "remote", "book"],
                 });
                 break;
               } catch {
-                // fallback to CPU delegate if GPU fails
+                // fallback if delegate fails
               }
             }
             if (!objDet) {
@@ -750,17 +750,19 @@ export function useProctoring({
                 let maxPhone = 0;
                 for (const det of detections) {
                   for (const cat of det.categories ?? []) {
-                    if (
-                      cat.categoryName === "cell phone" &&
-                      typeof cat.score === "number" &&
-                      cat.score > maxPhone
-                    ) {
+                    if (typeof cat.score !== "number") continue;
+                    const isCellPhone = cat.categoryName === "cell phone";
+                    // COCO EfficientDet frequently labels dark held smartphones as "remote"
+                    const isLikelyPhoneRemote =
+                      cat.categoryName === "remote" && cat.score >= 0.42;
+                    if ((isCellPhone || isLikelyPhoneRemote) && cat.score > maxPhone) {
                       maxPhone = cat.score;
                     }
                   }
                 }
                 lastPhoneConfidence = maxPhone;
-              } catch {
+              } catch (err) {
+                console.warn("[proctoring] ObjectDetector frame check failed:", err);
                 lastPhoneConfidence = 0;
               }
             }

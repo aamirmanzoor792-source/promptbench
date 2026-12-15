@@ -72,7 +72,7 @@ export const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
   maxYawDeg: 30,
   maxPitchUpDeg: 25,
   maxPitchDownDeg: 28,
-  minPhoneConfidence: 0.42,
+  minPhoneConfidence: 0.3,
   minIdentitySimilarity: 0.68,
   rapidMovementDelta: 0.18,
   darkFrameThreshold: 18,

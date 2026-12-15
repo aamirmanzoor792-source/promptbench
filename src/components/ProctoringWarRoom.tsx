@@ -28,7 +28,7 @@ interface WarRoomSnapshot {
 }
 
 export function ProctoringWarRoom() {
-  const [liveEnabled, setLiveEnabled] = useState(false);
+  const [liveEnabled, setLiveEnabled] = useState(true);
   const [snapshot, setSnapshot] = useState<WarRoomSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
 

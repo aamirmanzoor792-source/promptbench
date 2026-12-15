@@ -56,6 +56,136 @@ const OBJECT_DETECTOR_MODEL_URLS = [
 
 const ID_REVERIFY_INTERVAL_MS = 120_000; // 120s periodic biometric check
 
+// Module-level singleton cache so MediaPipe WASM + models download concurrently
+// with getUserMedia and stay warm across retries/remounts.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let cachedFaceLandmarker: any = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let cachedObjectDetector: any = null;
+let modelInitPromise: Promise<{
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  faceLandmarker: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  objectDetector: any;
+}> | null = null;
+
+async function fetchModelBytes(url: string): Promise<Uint8Array | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return null;
+  }
+}
+
+function loadVisionModelsOnce() {
+  if (cachedFaceLandmarker && cachedObjectDetector) {
+    return Promise.resolve({
+      faceLandmarker: cachedFaceLandmarker,
+      objectDetector: cachedObjectDetector,
+    });
+  }
+  if (modelInitPromise) return modelInitPromise;
+
+  modelInitPromise = (async () => {
+    const [vision, faceBuf, primaryObjBuf] = await Promise.all([
+      import("@mediapipe/tasks-vision"),
+      fetchModelBytes(FACE_LANDMARKER_MODEL_URL),
+      fetchModelBytes(OBJECT_DETECTOR_MODEL_URLS[0]),
+    ]);
+    const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+
+    // 1. Load FaceLandmarker sequentially (MediaPipe shares self.ModuleFactory globally)
+    if (!cachedFaceLandmarker) {
+      try {
+        for (const delegate of ["GPU", "CPU"] as const) {
+          try {
+            const baseOptions = faceBuf
+              ? { modelAssetBuffer: new Uint8Array(faceBuf), delegate }
+              : { modelAssetPath: FACE_LANDMARKER_MODEL_URL, delegate };
+            cachedFaceLandmarker = await vision.FaceLandmarker.createFromOptions(
+              fileset,
+              {
+                baseOptions,
+                runningMode: "VIDEO",
+                numFaces: 2,
+                outputFacialTransformationMatrixes: true,
+              }
+            );
+            break;
+          } catch {
+            // Fallback to CPU delegate if GPU fails
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    // 2. Independently load float16 ObjectDetector with warm-up inference verification
+    if (!cachedObjectDetector) {
+      try {
+        const warmupCanvas = document.createElement("canvas");
+        warmupCanvas.width = 64;
+        warmupCanvas.height = 64;
+        const warmupCtx = warmupCanvas.getContext("2d");
+        if (warmupCtx) {
+          warmupCtx.fillStyle = "#000000";
+          warmupCtx.fillRect(0, 0, 64, 64);
+        }
+
+        outer: for (let i = 0; i < OBJECT_DETECTOR_MODEL_URLS.length; i++) {
+          const modelUrl = OBJECT_DETECTOR_MODEL_URLS[i];
+          const preloadedBuf = i === 0 ? primaryObjBuf : null;
+          for (const delegate of ["GPU", "CPU"] as const) {
+            let candidate: Awaited<
+              ReturnType<typeof vision.ObjectDetector.createFromOptions>
+            > | null = null;
+            try {
+              const baseOptions = preloadedBuf
+                ? { modelAssetBuffer: new Uint8Array(preloadedBuf), delegate }
+                : { modelAssetPath: modelUrl, delegate };
+              candidate = await vision.ObjectDetector.createFromOptions(fileset, {
+                baseOptions,
+                runningMode: "IMAGE",
+                scoreThreshold: 0.25,
+                maxResults: 10,
+              });
+              // Verify inference actually works on this delegate before accepting it
+              candidate.detect(warmupCanvas);
+              cachedObjectDetector = candidate;
+              break outer;
+            } catch {
+              try {
+                candidate?.close();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    return {
+      faceLandmarker: cachedFaceLandmarker,
+      objectDetector: cachedObjectDetector,
+    };
+  })().catch(() => {
+    modelInitPromise = null;
+    return {
+      faceLandmarker: cachedFaceLandmarker,
+      objectDetector: cachedObjectDetector,
+    };
+  });
+
+  return modelInitPromise;
+}
+
 function computeAverageBrightness(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   width: number,
@@ -74,7 +204,7 @@ export function useProctoring({
   sessionId,
   enabled,
   chunkDurationMs = 10_000,
-  sampleIntervalMs = 600,
+  sampleIntervalMs = 200,
   trackAudioLevel = true,
   captureMode = process.env.NEXT_PUBLIC_PROCTORING_MODE === "event_only"
     ? "event_only"
@@ -191,9 +321,11 @@ export function useProctoring({
       let snapshotPath: string | undefined;
 
       if (flag.severity !== "low") {
-        try {
-          const blob = await captureSnapshotBlob();
-          if (blob) {
+        const uploadSnapshot = async (): Promise<string | undefined> => {
+          try {
+            const blob = await captureSnapshotBlob();
+            if (!blob) return undefined;
+
             // Try direct R2 pre-signed PUT first; fall back seamlessly to Supabase private storage
             const presignRes = await fetch(
               `/api/sessions/${sessionId}/proctoring/presign`,
@@ -220,24 +352,31 @@ export function useProctoring({
                   body: blob,
                 });
                 if (putRes.ok) {
-                  snapshotPath = `r2://${presign.objectKey}`;
+                  return `r2://${presign.objectKey}`;
                 }
               }
             }
 
-            if (!snapshotPath) {
-              const path = `${sessionId}/${Date.now()}-${flag.eventType.toLowerCase()}.jpg`;
-              const { error } = await supabaseRef.current.storage
-                .from("proctoring-snapshots")
-                .upload(path, blob, { contentType: "image/jpeg", upsert: false });
-              if (!error) {
-                snapshotPath = path;
-              }
+            const path = `${sessionId}/${Date.now()}-${flag.eventType.toLowerCase()}.jpg`;
+            const { error } = await supabaseRef.current.storage
+              .from("proctoring-snapshots")
+              .upload(path, blob, { contentType: "image/jpeg", upsert: false });
+            if (!error) {
+              return path;
             }
+          } catch {
+            // Non-fatal: still log the event even if snapshot upload fails
           }
-        } catch {
-          // Non-fatal: still log the event even if snapshot upload fails
-        }
+          return undefined;
+        };
+
+        // Bound snapshot upload wait so server telemetry persists within ~1.2s
+        snapshotPath = await Promise.race([
+          uploadSnapshot(),
+          new Promise<undefined>((resolve) =>
+            window.setTimeout(() => resolve(undefined), 1200)
+          ),
+        ]);
       }
 
       const payload: ProctoringFlagEvent = {
@@ -344,11 +483,10 @@ export function useProctoring({
 
     let cancelled = false;
     let loopTimerId: number | null = null;
-    let modelLoadTimerId: number | null = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let faceLandmarker: any = null;
+    let faceLandmarker: any = cachedFaceLandmarker;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let objectDetector: any = null;
+    let objectDetector: any = cachedObjectDetector;
     let analyser: AnalyserNode | null = null;
     let audioSamples: Uint8Array<ArrayBuffer> | null = null;
     let loudAudioStartMs: number | null = null;
@@ -356,8 +494,28 @@ export function useProctoring({
     let lastProcessedVideoTime = -1;
     let lastReportedAudioLevel = -1;
     let tickCounter = 0;
+    let lastPhoneScanMs = 0;
     let lastPhoneConfidence = 0;
     let hadMissingOrBlocked = false;
+
+    // Immediately kick off concurrent WASM + model download in parallel with getUserMedia
+    if (faceLandmarker) setModelReady(true);
+    if (objectDetector) setPhoneDetectorReady(true);
+    void loadVisionModelsOnce().then((models) => {
+      if (cancelled) return;
+      if (models.faceLandmarker) {
+        faceLandmarker = models.faceLandmarker;
+        setModelReady(true);
+      } else {
+        setModelReady(false);
+      }
+      if (models.objectDetector) {
+        objectDetector = models.objectDetector;
+        setPhoneDetectorReady(true);
+      } else {
+        setPhoneDetectorReady(false);
+      }
+    });
 
     async function start() {
       setStatus("requesting_media");
@@ -495,120 +653,6 @@ export function useProctoring({
 
       setStatus("active");
 
-      // Defer MediaPipe WASM/WebGL model loading +150ms so camera preview renders instantaneously
-      modelLoadTimerId = window.setTimeout(async () => {
-        if (cancelled) return;
-        let vision: typeof import("@mediapipe/tasks-vision");
-        let fileset: Awaited<
-          ReturnType<typeof import("@mediapipe/tasks-vision").FilesetResolver.forVisionTasks>
-        >;
-        try {
-          vision = await import("@mediapipe/tasks-vision");
-          fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-        } catch {
-          if (!cancelled) {
-            setModelReady(false);
-            setPhoneDetectorReady(false);
-          }
-          return;
-        }
-        if (cancelled) return;
-
-        // 1. Load FaceLandmarker sequentially (MediaPipe shares self.ModuleFactory globally)
-        try {
-          let landmarker: Awaited<
-            ReturnType<typeof vision.FaceLandmarker.createFromOptions>
-          > | null = null;
-          for (const delegate of ["GPU", "CPU"] as const) {
-            try {
-              landmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
-                baseOptions: {
-                  modelAssetPath: FACE_LANDMARKER_MODEL_URL,
-                  delegate,
-                },
-                runningMode: "VIDEO",
-                numFaces: 2,
-                outputFacialTransformationMatrixes: true,
-              });
-              break;
-            } catch {
-              // Fallback to CPU delegate if GPU fails
-            }
-          }
-          if (cancelled) {
-            landmarker?.close();
-            return;
-          }
-          if (landmarker) {
-            faceLandmarker = landmarker;
-            setModelReady(true);
-          } else {
-            setModelReady(false);
-          }
-        } catch {
-          if (!cancelled) setModelReady(false);
-        }
-
-        if (cancelled) return;
-
-        // 2. Independently load float16 ObjectDetector with warm-up inference verification
-        try {
-          const warmupCanvas = document.createElement("canvas");
-          warmupCanvas.width = 64;
-          warmupCanvas.height = 64;
-          const warmupCtx = warmupCanvas.getContext("2d");
-          if (warmupCtx) {
-            warmupCtx.fillStyle = "#000000";
-            warmupCtx.fillRect(0, 0, 64, 64);
-          }
-
-          let objDet: Awaited<
-            ReturnType<typeof vision.ObjectDetector.createFromOptions>
-          > | null = null;
-          outer: for (const modelUrl of OBJECT_DETECTOR_MODEL_URLS) {
-            for (const delegate of ["GPU", "CPU"] as const) {
-              let candidate: Awaited<
-                ReturnType<typeof vision.ObjectDetector.createFromOptions>
-              > | null = null;
-              try {
-                candidate = await vision.ObjectDetector.createFromOptions(fileset, {
-                  baseOptions: {
-                    modelAssetPath: modelUrl,
-                    delegate,
-                  },
-                  runningMode: "IMAGE",
-                  scoreThreshold: 0.25,
-                  maxResults: 10,
-                });
-                // Verify inference actually works on this delegate before accepting it
-                candidate.detect(warmupCanvas);
-                objDet = candidate;
-                break outer;
-              } catch {
-                try {
-                  candidate?.close();
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          }
-
-          if (cancelled) {
-            objDet?.close();
-            return;
-          }
-          if (objDet) {
-            objectDetector = objDet;
-            setPhoneDetectorReady(true);
-          } else {
-            setPhoneDetectorReady(false);
-          }
-        } catch {
-          if (!cancelled) setPhoneDetectorReady(false);
-        }
-      }, 150);
-
       // OffscreenCanvas when available to keep DOM canvas churn off main layout
       const sampleW = 32;
       const sampleH = 24;
@@ -653,12 +697,12 @@ export function useProctoring({
               setAudioLevel(level);
             }
 
-            if (level >= 45) {
+            if (level >= 42) {
               if (loudAudioStartMs === null) {
                 loudAudioStartMs = nowMs;
               } else if (
-                nowMs - loudAudioStartMs >= 1500 &&
-                nowMs - lastLoudAudioFlagMs >= 12_000
+                nowMs - loudAudioStartMs >= 400 &&
+                nowMs - lastLoudAudioFlagMs >= 3500
               ) {
                 lastLoudAudioFlagMs = nowMs;
                 void reportFlag({
@@ -793,12 +837,9 @@ export function useProctoring({
               needRecoveryIdCheckRef.current = true;
             }
 
-            // Float16 EfficientDet/SSD-MobileNet mobile phone scan (every N ticks per governor)
-            const govSnapshot = governorRef.current.getSnapshot();
-            if (
-              objectDetector &&
-              (tickCounter === 1 || tickCounter % govSnapshot.objectDetectorStride === 0)
-            ) {
+            // Float16 EfficientDet/SSD-MobileNet mobile phone scan (~4.5 FPS)
+            if (objectDetector && nowMs - lastPhoneScanMs >= 220) {
+              lastPhoneScanMs = nowMs;
               try {
                 const objRes = objectDetector.detect(video);
                 const detections = objRes?.detections ?? [];
@@ -824,12 +865,10 @@ export function useProctoring({
               } catch {
                 lastPhoneConfidence = 0;
               }
-            } else {
-              lastPhoneConfidence = 0;
             }
 
             const updatedGov = governorRef.current.recordInference(faceInferDuration);
-            nextInterval = updatedGov.sampleIntervalMs;
+            nextInterval = Math.min(updatedGov.sampleIntervalMs, 350);
             if (tickCounter % 5 === 0) {
               setGovernorState(updatedGov);
             }
@@ -853,29 +892,14 @@ export function useProctoring({
         loopTimerId = window.setTimeout(runTick, nextInterval);
       };
 
-      loopTimerId = window.setTimeout(runTick, sampleIntervalMs);
+      loopTimerId = window.setTimeout(runTick, 80);
     }
 
     void start();
 
     return () => {
       cancelled = true;
-      if (modelLoadTimerId !== null) window.clearTimeout(modelLoadTimerId);
       if (loopTimerId !== null) window.clearTimeout(loopTimerId);
-      if (faceLandmarker?.close) {
-        try {
-          faceLandmarker.close();
-        } catch {
-          // ignore
-        }
-      }
-      if (objectDetector?.close) {
-        try {
-          objectDetector.close();
-        } catch {
-          // ignore
-        }
-      }
       stopProctoring();
     };
   }, [

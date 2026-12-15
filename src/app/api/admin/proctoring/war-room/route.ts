@@ -145,7 +145,7 @@ export async function GET(request: Request) {
       await send();
       const interval = setInterval(() => {
         void send();
-      }, 3000);
+      }, 1000);
 
       request.signal.addEventListener("abort", () => {
         closed = true;

@@ -96,6 +96,7 @@ export class MovementAnomalyDetector {
   private readonly startedAtMs: number;
   private conditionStart = new Map<ProctoringEventType, number>();
   private lastEmitted = new Map<ProctoringEventType, number>();
+  private clearedSinceLastEmit = new Set<ProctoringEventType>();
   private lastNosePoint: { x: number; y: number } | null = null;
   private consecutiveIdentityMismatches = 0;
 
@@ -291,6 +292,9 @@ export class MovementAnomalyDetector {
     onTrigger: () => void
   ) {
     if (!active) {
+      if (this.lastEmitted.has(type)) {
+        this.clearedSinceLastEmit.add(type);
+      }
       this.conditionStart.delete(type);
       return;
     }
@@ -306,6 +310,7 @@ export class MovementAnomalyDetector {
 
     if (nowMs - start >= requiredDurationMs && this.canEmit(type, nowMs)) {
       this.lastEmitted.set(type, nowMs);
+      this.clearedSinceLastEmit.delete(type);
       onTrigger();
     }
   }
@@ -313,6 +318,9 @@ export class MovementAnomalyDetector {
   private canEmit(type: ProctoringEventType, nowMs: number): boolean {
     const last = this.lastEmitted.get(type);
     if (last === undefined) return true;
-    return nowMs - last >= this.config.cooldownMs;
+    const effectiveCooldown = this.clearedSinceLastEmit.has(type)
+      ? Math.min(this.config.cooldownMs, 1200)
+      : this.config.cooldownMs;
+    return nowMs - last >= effectiveCooldown;
   }
 }

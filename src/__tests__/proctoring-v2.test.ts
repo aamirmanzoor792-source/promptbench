@@ -127,6 +127,28 @@ describe("Proctoring v2, Identity, Governor, R2 & Security Hardening", () => {
     });
     expect(flagged.some((e) => e.eventType === "MOBILE_PHONE_DETECTED")).toBe(true);
     expect(flagged.find((e) => e.eventType === "MOBILE_PHONE_DETECTED")?.severity).toBe("high");
+
+    // Clear phone, then show again 1300ms later -> should re-emit without waiting full 3000ms cooldown
+    expect(
+      detector.evaluate({
+        timestampMs: 900,
+        faceCount: 1,
+        headPose: { yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
+        nosePoint: { x: 0.5, y: 0.5 },
+        frameBrightness: 120,
+        phoneConfidence: 0,
+      })
+    ).toHaveLength(0);
+
+    const reFlagged = detector.evaluate({
+      timestampMs: 1800,
+      faceCount: 1,
+      headPose: { yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
+      nosePoint: { x: 0.5, y: 0.5 },
+      frameBrightness: 120,
+      phoneConfidence: 0.35,
+    });
+    expect(reFlagged.some((e) => e.eventType === "MOBILE_PHONE_DETECTED")).toBe(true);
   });
 
   it("computes EAR liveness, 128-D face similarity, and AES-256-GCM encrypted embeddings", async () => {

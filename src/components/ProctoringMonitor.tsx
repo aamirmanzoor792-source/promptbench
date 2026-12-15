@@ -305,6 +305,29 @@ export function ProctoringMonitor({
                   )}
                   <span>{micActive ? "Mic Ready" : "Mic Off"}</span>
                 </div>
+                <div className="col-span-2 flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5 text-[11px]">
+                  <span className="flex items-center gap-1.5 text-slate-300">
+                    <ShieldCheck
+                      className={`h-3.5 w-3.5 ${
+                        modelReady && phoneDetectorReady
+                          ? "text-emerald-400"
+                          : "animate-pulse text-amber-400"
+                      }`}
+                    />
+                    {modelReady && phoneDetectorReady
+                      ? "Edge AI + Phone Detector Ready"
+                      : "Loading Edge AI Models..."}
+                  </span>
+                  <span
+                    className={
+                      modelReady && phoneDetectorReady
+                        ? "font-semibold text-emerald-400"
+                        : "text-amber-300"
+                    }
+                  >
+                    {modelReady && phoneDetectorReady ? "Active" : "Warming up"}
+                  </span>
+                </div>
               </div>
 
               {/* Live mic level meter */}
@@ -410,7 +433,11 @@ export function ProctoringMonitor({
               ? { left: `${panelPos.x}px`, top: `${panelPos.y}px` }
               : { right: "16px", bottom: "16px" }),
           }}
-          className="fixed z-40 overflow-hidden rounded-xl border border-slate-700/80 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur"
+          className={`fixed z-40 overflow-hidden rounded-xl border bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur transition-colors ${
+            activeWarning
+              ? "border-rose-500 ring-2 ring-rose-500/50"
+              : "border-slate-700/80"
+          }`}
         >
           {/* Left & Right edge resize handles (double-sided horizontal arrow) */}
           <div
@@ -463,6 +490,13 @@ export function ProctoringMonitor({
               {collapsed ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
             </button>
           </div>
+
+          {collapsed && activeWarning && (
+            <div className="flex items-center gap-1.5 border-b border-rose-500/40 bg-rose-950/90 px-2.5 py-1.5 text-[10px] font-semibold text-rose-200">
+              <ShieldAlert className="h-3 w-3 shrink-0 text-rose-400" />
+              <span className="truncate">{EVENT_LABELS[activeWarning.eventType]}</span>
+            </div>
+          )}
 
           <div className={collapsed ? "hidden" : "space-y-2 p-2.5"}>
             <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-slate-900">

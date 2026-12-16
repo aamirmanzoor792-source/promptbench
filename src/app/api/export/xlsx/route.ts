@@ -4,7 +4,12 @@ import { createServerSupabase } from "@/lib/supabase/server";
 import { estimateSessionCostUsd } from "@/lib/engines/ai-provider";
 import type { ScorecardBreakdown } from "@/types/assessment";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const url = request ? new URL(request.url) : null;
+  const filterParam = (url?.searchParams.get("filter") || "all").toLowerCase();
+  const topNRaw = Number(url?.searchParams.get("topN") || "10");
+  const topN = Number.isFinite(topNRaw) && topNRaw > 0 ? Math.min(200, Math.floor(topNRaw)) : 10;
+
   const supabase = await createServerSupabase();
   const {
     data: { user },
@@ -62,6 +67,52 @@ export async function GET() {
         .order("created_at", { ascending: true }),
     ]);
 
+  // Apply optional cohort filter (top_scorers, passed, rejected, awaiting_evaluator, released)
+  let exportSessions = [...(sessions ?? [])];
+  if (filterParam === "passed") {
+    exportSessions = exportSessions.filter((s) => {
+      const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
+      return sc?.evaluator_decision === "passed";
+    });
+  } else if (filterParam === "rejected" || filterParam === "failed") {
+    exportSessions = exportSessions.filter((s) => {
+      const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
+      return sc?.evaluator_decision === "rejected";
+    });
+  } else if (filterParam === "awaiting_evaluator") {
+    exportSessions = exportSessions.filter((s) => {
+      const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
+      return Boolean(sc) && !sc?.evaluator_decision;
+    });
+  } else if (filterParam === "released") {
+    exportSessions = exportSessions.filter((s) => {
+      const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
+      return Boolean(sc?.score_released);
+    });
+  } else if (filterParam === "top_scorers") {
+    exportSessions = exportSessions
+      .filter((s) => {
+        const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
+        return Boolean(sc);
+      })
+      .sort((a, b) => {
+        const scA = Array.isArray(a.scorecard) ? a.scorecard[0] : a.scorecard;
+        const scB = Array.isArray(b.scorecard) ? b.scorecard[0] : b.scorecard;
+        const scoreDiff = Number(scB?.total_score || 0) - Number(scA?.total_score || 0);
+        if (scoreDiff !== 0) return scoreDiff;
+        const debugDiff =
+          Number(scB?.debug_test_cases_score || 0) -
+          Number(scA?.debug_test_cases_score || 0);
+        if (debugDiff !== 0) return debugDiff;
+        const effA = a.tokens_used > 0 ? Number(scA?.total_score || 0) / (a.tokens_used / 1000) : 0;
+        const effB = b.tokens_used > 0 ? Number(scB?.total_score || 0) / (b.tokens_used / 1000) : 0;
+        return effB - effA;
+      })
+      .slice(0, topN);
+  }
+
+  const exportedSessionIds = new Set(exportSessions.map((s) => String(s.id)));
+
   // Precompute per-session tab switch & total integrity event counts
   const tabSwitchCountBySession = new Map<string, number>();
   const integrityCountBySession = new Map<string, number>();
@@ -80,9 +131,11 @@ export async function GET() {
   // Sheet 1: Candidate Scorecards Summary
   const summarySheet = workbook.addWorksheet("Candidate Scorecards");
   summarySheet.columns = [
+    { header: "Rank", key: "rank", width: 8 },
     { header: "Candidate Name", key: "name", width: 22 },
     { header: "Email", key: "email", width: 30 },
     { header: "Challenge", key: "challenge", width: 28 },
+    { header: "Decision", key: "decision", width: 14 },
     { header: "Language", key: "language", width: 12 },
     { header: "Type", key: "type", width: 12 },
     { header: "Prompt Quality (/40)", key: "pq", width: 20 },
@@ -109,7 +162,7 @@ export async function GET() {
     fgColor: { argb: "FF1E293B" },
   };
 
-  for (const s of sessions ?? []) {
+  exportSessions.forEach((s, idx) => {
     const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
     const breakdown = sc?.rubric_breakdown as ScorecardBreakdown | undefined;
     const budgetPct =
@@ -123,11 +176,21 @@ export async function GET() {
       s.tokens_used > 0
         ? Number((totalScoreNum / (s.tokens_used / 1000)).toFixed(1))
         : 0;
+    const decisionLabel =
+      sc?.evaluator_decision === "passed"
+        ? "Passed"
+        : sc?.evaluator_decision === "rejected"
+          ? "Failed"
+          : sc
+            ? "Pending Review"
+            : "In Progress";
 
     summarySheet.addRow({
+      rank: idx + 1,
       name: s.candidate_name,
       email: s.candidate_email,
       challenge: s.challenge?.title || "—",
+      decision: decisionLabel,
       language: s.language,
       type: s.is_synthetic ? "Benchmark" : "Live",
       pq: sc ? Number(sc.prompt_quality_score) : 0,
@@ -146,7 +209,7 @@ export async function GET() {
       integrity_events: integrityCountBySession.get(s.id) || 0,
       verdict: breakdown?.overall_verdict || s.phase,
     });
-  }
+  });
 
   // Sheet 2: Explainable Rubric Breakdown
   const rubricSheet = workbook.addWorksheet("Explainable Rubric");
@@ -165,7 +228,7 @@ export async function GET() {
     fgColor: { argb: "FF312E81" },
   };
 
-  for (const s of sessions ?? []) {
+  for (const s of exportSessions) {
     const sc = Array.isArray(s.scorecard) ? s.scorecard[0] : s.scorecard;
     const b = sc?.rubric_breakdown as ScorecardBreakdown | undefined;
     if (!b) continue;
@@ -226,6 +289,7 @@ export async function GET() {
   };
 
   for (const t of turns ?? []) {
+    if (!exportedSessionIds.has(String(t.session_id))) continue;
     tokenSheet.addRow({
       name: t.session?.candidate_name || "Unknown",
       turn: t.turn_number,
@@ -257,6 +321,7 @@ export async function GET() {
   };
 
   for (const ev of integrityLogs ?? []) {
+    if (!exportedSessionIds.has(String(ev.session_id))) continue;
     const sess = ev.session as unknown as {
       candidate_name?: string;
       candidate_email?: string;
@@ -287,7 +352,7 @@ export async function GET() {
     headers: {
       "Content-Type":
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "Content-Disposition": `attachment; filename="promptbench-scorecards-${new Date()
+      "Content-Disposition": `attachment; filename="promptbench-${filterParam}-${new Date()
         .toISOString()
         .slice(0, 10)}.xlsx"`,
     },

@@ -35,6 +35,11 @@ import {
   Search,
   Trash2,
   Wand2,
+  Trophy,
+  Mail,
+  Send,
+  X,
+  UserPlus,
 } from "lucide-react";
 import { estimateSessionCostUsd } from "@/lib/engines/ai-provider";
 import { formatNumber } from "@/lib/utils";
@@ -154,14 +159,24 @@ export function AdminConsoleClient({
   const isAdmin = viewerRole === "admin";
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<
-    "scorecards" | "applicants" | "challenges" | "ops"
+    "scorecards" | "applicants" | "evaluators" | "challenges" | "ops" | "outbox"
   >("scorecards");
   const [searchQuery, setSearchQuery] = useState("");
   const [evaluatorFilter, setEvaluatorFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [topScorersLimit, setTopScorersLimit] = useState<5 | 10 | 20 | 50>(10);
   const [sourceFilter, setSourceFilter] = useState("all");
   const [dateFilter, setDateFilter] = useState("all");
   const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [showBulkEmailModal, setShowBulkEmailModal] = useState(false);
+  const [bulkEmailTemplate, setBulkEmailTemplate] = useState<
+    "top_scorers" | "passed" | "rejected" | "custom"
+  >("top_scorers");
+  const [bulkEmailSubject, setBulkEmailSubject] = useState("");
+  const [bulkEmailBody, setBulkEmailBody] = useState("");
+  const [sendingBulkEmail, setSendingBulkEmail] = useState(false);
+  const [bulkEmailStatus, setBulkEmailStatus] = useState<string | null>(null);
+  const [bulkEmailError, setBulkEmailError] = useState<string | null>(null);
   const [targetEvaluatorId, setTargetEvaluatorId] = useState<string>(
     evaluators[0]?.id || ""
   );
@@ -279,7 +294,7 @@ export function AdminConsoleClient({
     return { ...s, sc, cost, efficiencyIndex };
   });
 
-  const filteredSessions = normalizedSessions.filter((s) => {
+  const baseFilteredSessions = normalizedSessions.filter((s) => {
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
       const hay = `${s.candidate_name} ${s.candidate_email} ${
@@ -295,6 +310,9 @@ export function AdminConsoleClient({
       evaluatorFilter !== "unassigned" &&
       s.assigned_evaluator_id !== evaluatorFilter
     ) {
+      return false;
+    }
+    if (statusFilter === "top_scorers" && !s.sc) {
       return false;
     }
     if (statusFilter === "passed" && s.sc?.evaluator_decision !== "passed") {
@@ -328,6 +346,153 @@ export function AdminConsoleClient({
 
     return true;
   });
+
+  const filteredSessions =
+    statusFilter === "top_scorers"
+      ? [...baseFilteredSessions]
+          .sort((a, b) => {
+            const scoreDiff =
+              Number(b.sc?.total_score || 0) - Number(a.sc?.total_score || 0);
+            if (scoreDiff !== 0) return scoreDiff;
+            const debugDiff =
+              Number(b.sc?.debug_test_cases_score || 0) -
+              Number(a.sc?.debug_test_cases_score || 0);
+            if (debugDiff !== 0) return debugDiff;
+            return b.efficiencyIndex - a.efficiencyIndex;
+          })
+          .slice(0, topScorersLimit)
+      : baseFilteredSessions;
+
+  const mailTargetSessions =
+    selectedSessionIds.length > 0
+      ? normalizedSessions.filter((s) => selectedSessionIds.includes(s.id))
+      : filteredSessions;
+
+  const passedCount = normalizedSessions.filter(
+    (s) => s.sc?.evaluator_decision === "passed"
+  ).length;
+  const rejectedCount = normalizedSessions.filter(
+    (s) => s.sc?.evaluator_decision === "rejected"
+  ).length;
+  const awaitingCount = normalizedSessions.filter(
+    (s) => Boolean(s.sc) && !s.sc?.evaluator_decision
+  ).length;
+  const releasedCount = normalizedSessions.filter(
+    (s) => Boolean(s.sc?.score_released)
+  ).length;
+  const candidateAppsCount = applications.filter(
+    (a) => (a.invite_role || "candidate") === "candidate"
+  ).length;
+
+  function getBulkEmailPreset(
+    template: "top_scorers" | "passed" | "rejected" | "custom"
+  ): { subject: string; body: string } {
+    if (template === "top_scorers") {
+      return {
+        subject: "Congratulations! You are shortlisted as a Top Scorer on PromptBench",
+        body:
+          "Hi {{name}},\n\n" +
+          "Congratulations! Based on your outstanding performance on {{challenge}} (Score: {{score}}), you have been shortlisted among our Top Scorers for the next interview round.\n\n" +
+          "Our recruiting team will share your interview schedule shortly.\n\n" +
+          "Best regards,\nRecruitment Team",
+      };
+    }
+    if (template === "passed") {
+      return {
+        subject: "You passed the PromptBench technical assessment!",
+        body:
+          "Hi {{name}},\n\n" +
+          "Great news — you have passed the {{challenge}} technical assessment (Score: {{score}}).\n\n" +
+          "We are excited to move your application forward and will reach out soon with next steps.\n\n" +
+          "Best regards,\nRecruitment Team",
+      };
+    }
+    if (template === "rejected") {
+      return {
+        subject: "Update on your PromptBench technical assessment",
+        body:
+          "Hi {{name}},\n\n" +
+          "Thank you for taking the time to complete the {{challenge}} technical assessment.\n\n" +
+          "After careful review, we will not be moving forward with your application at this time. We appreciate your effort and encourage you to apply again in the future.\n\n" +
+          "Best regards,\nRecruitment Team",
+      };
+    }
+    return {
+      subject: "Update regarding your PromptBench assessment",
+      body:
+        "Hi {{name}},\n\n" +
+        "We are reaching out regarding your {{challenge}} assessment (Score: {{score}}).\n\n" +
+        "Best regards,\nRecruitment Team",
+    };
+  }
+
+  function applyBulkEmailTemplate(
+    template: "top_scorers" | "passed" | "rejected" | "custom"
+  ) {
+    setBulkEmailTemplate(template);
+    const preset = getBulkEmailPreset(template);
+    setBulkEmailSubject(preset.subject);
+    setBulkEmailBody(preset.body);
+  }
+
+  function openBulkEmailModal() {
+    const initialTemplate: "top_scorers" | "passed" | "rejected" | "custom" =
+      statusFilter === "top_scorers"
+        ? "top_scorers"
+        : statusFilter === "passed"
+          ? "passed"
+          : statusFilter === "rejected"
+            ? "rejected"
+            : "custom";
+    applyBulkEmailTemplate(initialTemplate);
+    setBulkEmailStatus(null);
+    setBulkEmailError(null);
+    setShowBulkEmailModal(true);
+  }
+
+  async function handleSendBulkEmail() {
+    if (!bulkEmailSubject.trim() || !bulkEmailBody.trim()) {
+      setBulkEmailError("Subject and message body are required.");
+      return;
+    }
+    if (mailTargetSessions.length === 0) {
+      setBulkEmailError("No recipients available for bulk email.");
+      return;
+    }
+    setSendingBulkEmail(true);
+    setBulkEmailError(null);
+    setBulkEmailStatus(null);
+    try {
+      const res = await fetch("/api/admin/bulk-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject: bulkEmailSubject.trim(),
+          body: bulkEmailBody.trim(),
+          recipients: mailTargetSessions.map((s) => ({
+            email: s.candidate_email,
+            name: s.candidate_name,
+            score: s.sc ? Number(s.sc.total_score) : null,
+            challenge: s.challenge?.title || "PromptBench Assessment",
+            session_id: s.id,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBulkEmailError(data.error || "Failed to send bulk email.");
+      } else {
+        setBulkEmailStatus(
+          `Bulk email processed for ${data.total} candidate${data.total === 1 ? "" : "s"} (${data.sent} delivered via SMTP, ${data.queued} queued in Outbox).`
+        );
+        router.refresh();
+      }
+    } catch {
+      setBulkEmailError("Network error while sending bulk email.");
+    } finally {
+      setSendingBulkEmail(false);
+    }
+  }
 
   const scoredSessions = normalizedSessions.filter((s) => s.sc);
   const avgScore =
@@ -682,11 +847,21 @@ export function AdminConsoleClient({
         </div>
 
         <a
-          href="/api/export/xlsx"
+          href={`/api/export/xlsx?filter=${encodeURIComponent(statusFilter)}&topN=${topScorersLimit}`}
           className="btn-tactile inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-500"
         >
           <FileSpreadsheet className="h-4 w-4" />
-          Export Scorecards (.xlsx)
+          {statusFilter === "top_scorers"
+            ? `Export Top ${topScorersLimit} (.xlsx)`
+            : statusFilter === "passed"
+              ? "Export Passed (.xlsx)"
+              : statusFilter === "rejected"
+                ? "Export Failed (.xlsx)"
+                : statusFilter === "awaiting_evaluator"
+                  ? "Export Pending Review (.xlsx)"
+                  : statusFilter === "released"
+                    ? "Export Released (.xlsx)"
+                    : "Export Scorecards (.xlsx)"}
         </a>
       </div>
 
@@ -747,67 +922,100 @@ export function AdminConsoleClient({
         ))}
       </div>
 
-      {/* Pill-Styled Segmented Tabs (Admin sees all 3; Evaluator sees Review Queue only) */}
-      {isAdmin && (
-      <div className="mt-8 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex w-full gap-1 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-1 sm:w-auto sm:inline-flex">
-          <button
-            onClick={() => setActiveTab("scorecards")}
-            className={`btn-tactile shrink-0 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold sm:px-4 ${
-              activeTab === "scorecards"
-                ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            Scorecards &amp; Batch Assignment ({normalizedSessions.length})
-          </button>
-          <button
-            onClick={() => setActiveTab("applicants")}
-            className={`btn-tactile shrink-0 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold sm:px-4 ${
-              activeTab === "applicants"
-                ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            Applicants &amp; Invites ({applications.length})
-          </button>
-          <button
-            onClick={() => setActiveTab("challenges")}
-            className={`btn-tactile shrink-0 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold sm:px-4 ${
-              activeTab === "challenges"
-                ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            Challenges &amp; Token Budgets ({challenges.length})
-          </button>
-          <button
-            onClick={() => setActiveTab("ops")}
-            className={`btn-tactile shrink-0 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold sm:px-4 ${
-              activeTab === "ops"
-                ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            Calibration &amp; Queue Ops
-          </button>
-        </div>
-
-        {activeTab === "challenges" && (
-          <button
-            onClick={() => setShowCreateForm((v) => !v)}
-            className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] hover:opacity-95"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            New Challenge
-          </button>
+      {/* Admin-Only Left Sidebar Layout; Evaluator keeps clean single-column queue */}
+      <div
+        className={
+          isAdmin
+            ? "mt-8 flex flex-col gap-6 lg:grid lg:grid-cols-[256px_minmax(0,1fr)] lg:items-start"
+            : "mt-6"
+        }
+      >
+        {isAdmin && (
+          <aside className="surface-card rounded-2xl p-2.5 lg:sticky lg:top-20">
+            <div className="mb-2 hidden px-3 pt-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] lg:block">
+              Admin Navigation
+            </div>
+            <nav
+              aria-label="Admin Console Navigation"
+              className="flex gap-1.5 overflow-x-auto lg:flex-col lg:gap-1"
+            >
+              {[
+                {
+                  id: "scorecards" as const,
+                  label: "Scorecards & Top Scorers",
+                  count: normalizedSessions.length,
+                  icon: Trophy,
+                },
+                {
+                  id: "applicants" as const,
+                  label: "Candidate Invites & CSV",
+                  count: candidateAppsCount,
+                  icon: UserPlus,
+                },
+                {
+                  id: "evaluators" as const,
+                  label: "Evaluators & Bulk Invite",
+                  count: evaluators.length,
+                  icon: UserCheck,
+                },
+                {
+                  id: "challenges" as const,
+                  label: "Challenges & Budgets",
+                  count: challenges.length,
+                  icon: SlidersHorizontal,
+                },
+                {
+                  id: "ops" as const,
+                  label: "War-Room & Queue Ops",
+                  count: null as number | null,
+                  icon: Activity,
+                },
+                {
+                  id: "outbox" as const,
+                  label: "Email Outbox",
+                  count: emails.length,
+                  icon: Mail,
+                },
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`btn-tactile flex shrink-0 items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-semibold transition-colors lg:w-full ${
+                      active
+                        ? "bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 whitespace-nowrap">
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.count !== null && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+                          active
+                            ? "bg-white/20 text-[var(--accent-fg)]"
+                            : "bg-[var(--surface-2)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {item.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </aside>
         )}
-      </div>
-      )}
 
+        <div className="min-w-0">
       {/* TAB 1: SCORECARDS & COST ANALYTICS */}
       {activeTab === "scorecards" && (
-        <div className="mt-6 space-y-6">
+        <div className="space-y-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             {/* Bar Chart */}
             <div className="surface-card min-w-0 rounded-2xl p-4 sm:p-5">
@@ -1002,6 +1210,108 @@ export function AdminConsoleClient({
             </div>
           )}
 
+          {/* Quick Cohort Filter Pills + Bulk Mail CTA */}
+          <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              {[
+                {
+                  id: "all",
+                  label: "All",
+                  count: normalizedSessions.length,
+                  activeClass: "bg-[var(--accent)] text-[var(--accent-fg)]",
+                },
+                {
+                  id: "top_scorers",
+                  label: "Top Scorers",
+                  count: Math.min(topScorersLimit, scoredSessions.length),
+                  activeClass: "bg-amber-500 text-slate-950",
+                },
+                {
+                  id: "passed",
+                  label: "Passed",
+                  count: passedCount,
+                  activeClass: "bg-emerald-600 text-white",
+                },
+                {
+                  id: "rejected",
+                  label: "Failed",
+                  count: rejectedCount,
+                  activeClass: "bg-red-600 text-white",
+                },
+                {
+                  id: "awaiting_evaluator",
+                  label: "Pending Review",
+                  count: awaitingCount,
+                  activeClass: "bg-cyan-600 text-white",
+                },
+                {
+                  id: "released",
+                  label: "Released",
+                  count: releasedCount,
+                  activeClass: "bg-violet-600 text-white",
+                },
+              ].map((pill) => {
+                const isActive = statusFilter === pill.id;
+                return (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => setStatusFilter(pill.id)}
+                    className={`btn-tactile inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      isActive
+                        ? `${pill.activeClass} shadow-sm`
+                        : "border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {pill.id === "top_scorers" && (
+                      <Trophy className="h-3.5 w-3.5" />
+                    )}
+                    <span>{pill.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                        isActive
+                          ? "bg-black/15"
+                          : "bg-[var(--surface-1)] text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {pill.count}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {statusFilter === "top_scorers" && (
+                <select
+                  aria-label="Top Scorers Limit"
+                  value={topScorersLimit}
+                  onChange={(e) =>
+                    setTopScorersLimit(
+                      Number(e.target.value) as 5 | 10 | 20 | 50
+                    )
+                  }
+                  className="rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-500 focus:outline-none"
+                >
+                  <option value={5}>Top 5</option>
+                  <option value={10}>Top 10</option>
+                  <option value={20}>Top 20</option>
+                  <option value={50}>Top 50</option>
+                </select>
+              )}
+            </div>
+
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={mailTargetSessions.length === 0}
+                onClick={openBulkEmailModal}
+                className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-[var(--accent-fg)] shadow-sm hover:opacity-95 disabled:opacity-50"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                Send Bulk Mail ({mailTargetSessions.length})
+              </button>
+            )}
+          </div>
+
           {/* Search & Multi-Filter Toolbar */}
           <div className="surface-card rounded-2xl p-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
@@ -1038,9 +1348,10 @@ export function AdminConsoleClient({
                 className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               >
                 <option value="all">All Statuses</option>
+                <option value="top_scorers">Top Scorers (Top {topScorersLimit})</option>
                 <option value="awaiting_evaluator">Awaiting Evaluator</option>
                 <option value="passed">Passed</option>
-                <option value="rejected">Rejected</option>
+                <option value="rejected">Failed / Rejected</option>
                 <option value="released">Report Released</option>
                 <option value="in_progress">In Progress</option>
               </select>
@@ -1136,7 +1447,7 @@ export function AdminConsoleClient({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {filteredSessions.map((s) => {
+                {filteredSessions.map((s, idx) => {
                   const pct =
                     s.token_budget > 0
                       ? Math.round((s.tokens_used / s.token_budget) * 100)
@@ -1145,6 +1456,14 @@ export function AdminConsoleClient({
                   const assignedName = s.assigned_evaluator_id
                     ? evaluatorMap[s.assigned_evaluator_id] || "Assigned"
                     : null;
+                  const rankBadgeClass =
+                    idx === 0
+                      ? "bg-amber-500/20 text-amber-400 border-amber-500/40"
+                      : idx === 1
+                        ? "bg-slate-400/20 text-slate-300 border-slate-400/40"
+                        : idx === 2
+                          ? "bg-orange-500/20 text-orange-400 border-orange-500/40"
+                          : "bg-[var(--surface-2)] text-[var(--text-muted)] border-[var(--border-subtle)]";
                   return (
                     <tr
                       key={s.id}
@@ -1167,8 +1486,15 @@ export function AdminConsoleClient({
                         </td>
                       )}
                       <td className="px-4 py-3">
-                        <div className="font-semibold text-[var(--text-primary)]">
-                          {s.candidate_name}
+                        <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                          {statusFilter === "top_scorers" && (
+                            <span
+                              className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${rankBadgeClass}`}
+                            >
+                              #{idx + 1}
+                            </span>
+                          )}
+                          <span>{s.candidate_name}</span>
                         </div>
                         <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                           <span>{s.challenge?.title || "—"}</span>
@@ -1308,19 +1634,60 @@ export function AdminConsoleClient({
         </div>
       )}
 
-      {/* TAB: APPLICANTS, INVITES & EMAIL OUTBOX */}
+      {/* TAB: CANDIDATE INVITES & CSV */}
       {activeTab === "applicants" && isAdmin && (
         <ApplicantsInvitesPanel
           applications={applications}
           challenges={challenges}
           evaluators={evaluators}
           emails={emails}
+          viewMode="candidates"
+        />
+      )}
+
+      {/* TAB: EVALUATORS & BULK INVITE */}
+      {activeTab === "evaluators" && isAdmin && (
+        <ApplicantsInvitesPanel
+          applications={applications}
+          challenges={challenges}
+          evaluators={evaluators}
+          emails={emails}
+          viewMode="evaluators"
+        />
+      )}
+
+      {/* TAB: EMAIL OUTBOX */}
+      {activeTab === "outbox" && isAdmin && (
+        <ApplicantsInvitesPanel
+          applications={applications}
+          challenges={challenges}
+          evaluators={evaluators}
+          emails={emails}
+          viewMode="outbox"
         />
       )}
 
       {/* TAB 2: CHALLENGES & CONFIGURABLE TOKEN BUDGETS */}
       {activeTab === "challenges" && (
-        <div className="mt-6 space-y-6">
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-[var(--text-primary)]">
+                Challenges &amp; Token Budgets ({challenges.length})
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Create coding problems, tune token budgets, and manage hidden test suites.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] hover:opacity-95"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {showCreateForm ? "Close Form" : "New Challenge"}
+            </button>
+          </div>
           {showCreateForm && (
             <form
               onSubmit={handleCreateChallenge}
@@ -1891,6 +2258,166 @@ export function AdminConsoleClient({
 
           {/* Real-Time 600-User Proctoring War-Room (SSE Risk Triage) */}
           <ProctoringWarRoom />
+        </div>
+      )}
+        </div>
+      </div>
+
+      {/* BULK CANDIDATE EMAIL MODAL (Admin Only) */}
+      {showBulkEmailModal && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="surface-card w-full max-w-2xl rounded-2xl border border-[var(--border-strong)] p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text-primary)]">
+                  <Mail className="h-4 w-4 text-[var(--accent)]" />
+                  Send Bulk Email to Candidates
+                </h3>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  Targeting{" "}
+                  <strong className="text-[var(--text-primary)]">
+                    {mailTargetSessions.length}
+                  </strong>{" "}
+                  {selectedSessionIds.length > 0
+                    ? "checkbox-selected"
+                    : statusFilter === "top_scorers"
+                      ? `Top ${topScorersLimit} Scorers`
+                      : statusFilter === "passed"
+                        ? "Passed"
+                        : statusFilter === "rejected"
+                          ? "Failed"
+                          : "currently filtered"}{" "}
+                  candidate{mailTargetSessions.length === 1 ? "" : "s"}. Supports{" "}
+                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 text-[11px]">
+                    {"{{name}}"}
+                  </code>
+                  ,{" "}
+                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 text-[11px]">
+                    {"{{score}}"}
+                  </code>
+                  , and{" "}
+                  <code className="rounded bg-[var(--surface-2)] px-1 py-0.5 text-[11px]">
+                    {"{{challenge}}"}
+                  </code>
+                  .
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkEmailModal(false)}
+                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Template Selector */}
+            <div className="mt-4 flex flex-wrap gap-2">
+              {[
+                { id: "top_scorers" as const, label: "Top Scorer Shortlist" },
+                { id: "passed" as const, label: "Passed Notification" },
+                { id: "rejected" as const, label: "Failed / Not Selected" },
+                { id: "custom" as const, label: "Custom Update" },
+              ].map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => applyBulkEmailTemplate(tpl.id)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    bulkEmailTemplate === tpl.id
+                      ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                      : "border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {tpl.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Recipients Preview */}
+            <div className="mt-4 max-h-24 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-2.5">
+              <div className="flex flex-wrap gap-1.5">
+                {mailTargetSessions.slice(0, 25).map((s) => (
+                  <span
+                    key={s.id}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                  >
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {s.candidate_name}
+                    </span>
+                    <span className="text-[var(--text-muted)]">
+                      ({s.candidate_email})
+                    </span>
+                  </span>
+                ))}
+                {mailTargetSessions.length > 25 && (
+                  <span className="px-2 py-0.5 text-[11px] font-semibold text-[var(--text-muted)]">
+                    +{mailTargetSessions.length - 25} more
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Subject & Body */}
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                  Email Subject
+                </label>
+                <input
+                  type="text"
+                  value={bulkEmailSubject}
+                  onChange={(e) => setBulkEmailSubject(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                  Message Body
+                </label>
+                <textarea
+                  rows={6}
+                  value={bulkEmailBody}
+                  onChange={(e) => setBulkEmailBody(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {bulkEmailError && (
+              <div className="mt-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-medium text-red-400">
+                {bulkEmailError}
+              </div>
+            )}
+            {bulkEmailStatus && (
+              <div className="mt-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-400">
+                {bulkEmailStatus}
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowBulkEmailModal(false)}
+                className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={sendingBulkEmail || mailTargetSessions.length === 0}
+                onClick={handleSendBulkEmail}
+                className="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-50"
+              >
+                {sendingBulkEmail ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                Send Bulk Mail ({mailTargetSessions.length})
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
